@@ -309,6 +309,9 @@ const canStartBatch = computed(() => unfinished.value && !store.isLive && !store
 
 /** 已经有取消/中断痕迹时，按钮文案换成「继续转写」 */
 const startLabel = computed(() => {
+  // 正在跑就明说在跑：这里以前落到「开始转写」，按钮虽是禁用的，
+  // 但用户看到「开始转写」会以为任务已经停了，实际后台还在烧显卡。
+  if (store.isLive) return t('转写中')
   if (!store.batchId || store.status === 'pending') return t('开始转写')
   const s = store.status || ''
   if (s === 'cancelled' || s === 'interrupted') return t('继续转写')

@@ -1152,6 +1152,10 @@ class CrispAsrClient:
         self._pools: set = set()
         # 进程级取消信号：置位后各片循环立刻跳出，进程池被强杀
         self._abort = threading.Event()
+        # 进程池里正在用的模型名 -> 引用计数。模型由 worker 子进程加载，
+        # 父进程 _sessions 永远是空的，光看它会一直报「未加载模型」。
+        self._pool_models: dict[str, int] = {}
+        self._pool_lock = threading.Lock()
 
     # ── 取消 ────────────────────────────────────────────
     def abort_running(self) -> int:
@@ -1171,6 +1175,26 @@ class CrispAsrClient:
     def clear_abort(self) -> None:
         """复位取消信号。每次新转写开始前调用。"""
         self._abort.clear()
+
+    # ── 进程池模型登记 ──────────────────────────────────
+    def _hold_pool_models(self, filenames) -> None:
+        """进程池建好后登记它要用的模型，供界面判断「已加载」。"""
+        with self._pool_lock:
+            for fn in filenames:
+                if fn:
+                    self._pool_models[fn] = self._pool_models.get(fn, 0) + 1
+
+    def _release_pool_models(self, filenames) -> None:
+        """进程池关闭后注销。计数归零才移除，同名池可并存。"""
+        with self._pool_lock:
+            for fn in filenames:
+                if not fn:
+                    continue
+                left = self._pool_models.get(fn, 0) - 1
+                if left > 0:
+                    self._pool_models[fn] = left
+                else:
+                    self._pool_models.pop(fn, None)
 
     def _cancelled(self, cancel_check) -> bool:
         """是否已取消。cancel_check 为上层传入的 `() -> bool` 谓词。"""
@@ -1487,6 +1511,7 @@ class CrispAsrClient:
             ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
                                      initializer=_slice_worker_init)
             self._pools.add(ex)
+            self._hold_pool_models([model_filename])
             futures = {ex.submit(_slice_worker, t): k
                        for k, t in enumerate(tasks)}
             for fut in as_completed(futures):
@@ -1508,6 +1533,7 @@ class CrispAsrClient:
         finally:
             if ex is not None:
                 self._pools.discard(ex)
+                self._release_pool_models([model_filename])
                 if aborted or self._abort.is_set():
                     # 取消：杀掉 worker，否则它们会把剩下的片全部跑完
                     _kill_pool(ex)
@@ -1600,6 +1626,7 @@ class CrispAsrClient:
         align_ex = ProcessPoolExecutor(max_workers=align_workers, mp_context=ctx,
                                        initializer=_slice_worker_init)
         self._pools.update({asr_ex, align_ex})
+        self._hold_pool_models([model_filename, aligner_filename])
         aborted = False
         try:
             asr_jobs: dict = {}
@@ -1694,6 +1721,7 @@ class CrispAsrClient:
         finally:
             self._pools.discard(asr_ex)
             self._pools.discard(align_ex)
+            self._release_pool_models([model_filename, aligner_filename])
             if aborted or self._abort.is_set():
                 # 取消：两个池的 worker 一起杀掉，不等它们跑完手上的片
                 _kill_pool(asr_ex)
@@ -2030,9 +2058,17 @@ class CrispAsrClient:
         return filename
 
     def loaded_models(self) -> list[str]:
-        """已加载进内存的模型文件名（用于界面区分「就绪」与「在跑」）。"""
+        """已加载进内存的模型文件名（用于界面区分「就绪」与「在跑」）。
+
+        父进程会话与进程池模型取并集：流水线/并行路径的模型加载在 worker
+        子进程里，父进程 _sessions 恒空，只看它会把正在满负荷转写判成
+        「未加载模型」，界面按钮也跟着错成「启动服务」。
+        """
         with self._lock:
-            return list(self._sessions.keys())
+            names = list(self._sessions.keys())
+        with self._pool_lock:
+            pool = [m for m in self._pool_models if m not in names]
+        return names + pool
 
 
 _shared: Optional[CrispAsrClient] = None

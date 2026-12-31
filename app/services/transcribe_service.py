@@ -218,9 +218,12 @@ class TranscribeService:
         except Exception as e:  # noqa: BLE001 中止失败不阻断取消流程
             _log.warning("中止推理进程失败：%s", e)
 
-        t = self._thread
-        if t is not None and t.is_alive():
-            t.join(timeout=wait)
+        # 这里不能叫 t：本方法上面已经用 i18n 的 t() 做文案，同名赋值会让 Python
+        # 把 t 判成局部变量，第一处 t("正在停止") 就抛 UnboundLocalError，
+        # abort_running 永远走不到，表现为「点了取消，状态变了但转写还在跑」。
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=wait)
         job = self._get(jid)
         if job is not None and not job.is_terminal:
             # 线程仍未收敛：落终态避免 UI 永远转圈。此时进程已被强杀，

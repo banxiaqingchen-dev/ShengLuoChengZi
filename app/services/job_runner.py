@@ -512,8 +512,11 @@ class JobRunner:
                 aligner_filename=aligner,
                 on_slice=_on_slice,
                 on_repair=_on_repair,
-                # 取消信号下传给片循环：进程池 worker 里没有别的可中断点
-                cancel_check=lambda: bool(job.cancel_flag))
+                # 取消信号下传给片循环：进程池 worker 里没有别的可中断点。
+                # 必须实时查 store —— 这里的 job 是进函数时的 deepcopy 快照，
+                # 用户点取消改的是 store 里的对象，读快照永远拿到 False，
+                # 结果就是状态已「已取消」而进程还在跑。
+                cancel_check=lambda: self._store.cancel_requested(job_id))
         except CrispAsrCancelled as e:
             # 用户点了停止：走 CancelledError 的既有终态收尾
             raise CancelledError(str(e)) from e

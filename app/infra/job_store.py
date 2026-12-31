@@ -91,6 +91,15 @@ class JobStore:
             self._save(job)
 
     # ── 读 ─────────────────────────────────────────────
+    def cancel_requested(self, job_id: str) -> bool:
+        """读取消标志，不深拷贝、不加锁。
+
+        片循环每片都要问一次，走 get() 会把整个 Job（含 segments）深拷贝一遍，
+        几千段的任务上开销很实在。这里只读一个 bool，dict.get 在 GIL 下安全。
+        """
+        j = self._jobs.get(job_id)
+        return bool(j is not None and getattr(j, "cancel_flag", False))
+
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
             j = self._jobs.get(job_id)
