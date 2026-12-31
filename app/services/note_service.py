@@ -871,11 +871,29 @@ class NoteService:
             index = (chunk or {}).get("index") or 0
             target = folder / (f"note_policy_dropped_{job_id or 'job'}"
                                f"_{stage}_c{index}.txt")
-            body = "\n\n".join(f"[第 {rec.idx} 行] {rec.reason}\n{rec.text}"
-                                 for rec in drops)
+            # 按轮分批列出：同一次拦截可能砍掉整片里的几十行，平铺成一段没法看，
+            # 分轮分组后能对上模型重试了几次、每轮删了哪些。
+            blocks: list[str] = []
+            order: list[int] = []
+            grouped: dict[int, list] = {}
+            for rec in drops:
+                key = getattr(rec, "round_no", 0) or 0
+                if key not in grouped:
+                    grouped[key] = []
+                    order.append(key)
+                grouped[key].append(rec)
+            for round_no in order:
+                group = grouped[round_no]
+                source = getattr(group[0], "source", "") or "自动剔除"
+                head = (f"=== 第 {round_no} 轮 一次性剔除 {len(group)} 行"
+                        f"（{source}）===" if round_no else
+                        f"=== 一次性剔除 {len(group)} 行（{source}）===")
+                blocks.append(head + "\n\n" + "\n\n".join(
+                    f"[第 {rec.idx} 行] {rec.reason}\n{rec.text}" for rec in group))
+            body = f"共 {len(drops)} 行，分 {len(order)} 轮剔除\n\n" + "\n\n".join(blocks)
             target.write_text(body, encoding="utf-8")
-            log.warning("内容策略拦截自动剔除 %d 行已落盘 job=%s stage=%s -> %s",
-                        len(drops), job_id, stage, target)
+            log.warning("内容策略拦截自动剔除 %d 行（%d 轮）已落盘 job=%s stage=%s -> %s",
+                        len(drops), len(order), job_id, stage, target)
             return str(target)
         except Exception:
             log.exception("自动剔除记录落盘失败 job=%s stage=%s", job_id, stage)
@@ -898,9 +916,10 @@ class NoteService:
             chunk = None
         tips = ""
         if drops:
+            rounds = len({getattr(rec, "round_no", 0) or 0 for rec in drops})
             listed = "\n".join(f"第 {rec.idx} 行（{rec.reason}）" for rec in drops[:6])
-            tips += (f"\n\n已自动剔除以下 {len(drops)} 行后仍被拦截，可以继续删改这些段落："
-                     f"\n{listed}")
+            tips += (f"\n\n已分 {rounds} 轮自动剔除共 {len(drops)} 行后仍被拦截，"
+                     f"可以继续删改这些段落：{listed}")
         if chunk:
             rows = chunk.get("rows") or []
             chars = chunk.get("chars") or sum(len(str(t or "")) for _, t in rows)
