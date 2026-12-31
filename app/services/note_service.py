@@ -28,6 +28,7 @@ from app.infra.llm_client import (LLMAuthError, LLMClient, LLMConfigError, LLMCo
 from app.infra import prompt_store as PS
 from app.infra.prompt_store import PromptMissing, load_note_prompts, prompt_report
 from app.core import prompt_guard as PG
+from app.core.policy_soft import soft_chat_with_drop
 
 __all__ = ["NoteService", "NoteError", "NoteBusy", "get_note_service"]
 
@@ -726,40 +727,47 @@ class NoteService:
                 self._progress(job_id, 8.0, "成篇生成")
                 try:
                     markdown = self._reduce(client, sys_prompt, rows, topic, duration,
-                                            pool="", stream=stream,
+                                            pool="", stream=stream, job_id=job_id,
                                             on_delta=lambda r: self._progress(
                                                 job_id, _pct(8, 92, r), "成篇生成"))
                 except LLMContentPolicyError as e:
-                    raise self._policy_note("成篇生成阶段", None, job_id) from e
+                    raise self._policy_note("成篇生成阶段", None, job_id,
+                                            drops=getattr(e, "drops", None)) from e
             else:
                 parts: list[tuple[int, str]] = []
                 for chunk in chunks:
                     self._progress(job_id, _pct(5, 55, (chunk["index"] - 1) / len(chunks)),
                                    f"分段抽取 {chunk['index']}/{len(chunks)}")
                     try:
-                        text = _chat_soft(
-                            client,
+                        text, _drops = soft_chat_with_drop(
+                            lambda msgs: _chat_soft(client, msgs, 0.2),
                             [{"role": "system", "content": map_prompt},
                              {"role": "user", "content": NP.build_map_user(chunk)}],
-                            0.2)
+                            suspects=_POLICY_SUSPECTS,
+                            tag=f"分段抽取 {chunk['index']}/{chunk['total']}")
+                        self._dump_dropped(job_id, _drops, "map", chunk)
                     except LLMContentPolicyError as e:
-                        raise self._policy_note("分段抽取阶段", chunk, job_id) from e
+                        raise self._policy_note("分段抽取阶段", chunk, job_id,
+                                                drops=getattr(e, "drops", None)) from e
                     parts.append((chunk["index"], text))
                 self._progress(job_id, 58.0, "归并候选池")
                 try:
                     pool = self._merge(client, merge_prompt, parts,
                                        on_step=lambda r: self._progress(
-                                           job_id, _pct(58, 78, r), "归并候选池"))
+                                           job_id, _pct(58, 78, r), "归并候选池"),
+                                       job_id=job_id)
                 except LLMContentPolicyError as e:
-                    raise self._policy_note("候选池归并阶段", None, job_id) from e
+                    raise self._policy_note("候选池归并阶段", None, job_id,
+                                            drops=getattr(e, "drops", None)) from e
                 self._progress(job_id, 80.0, "成篇生成")
                 try:
                     markdown = self._reduce(client, sys_prompt, rows, topic, duration,
-                                            pool=pool, stream=stream,
+                                            pool=pool, stream=stream, job_id=job_id,
                                             on_delta=lambda r: self._progress(
                                                 job_id, _pct(80, 96, r), "成篇生成"))
                 except LLMContentPolicyError as e:
-                    raise self._policy_note("成篇生成阶段", None, job_id) from e
+                    raise self._policy_note("成篇生成阶段", None, job_id,
+                                            drops=getattr(e, "drops", None)) from e
 
 
             markdown = self._clean(markdown)
@@ -768,7 +776,7 @@ class NoteService:
             # 成篇后确认末句有没有写完：停在半句上就带尾部上下文续写补全，
             # 续到上限仍不完整则显式报错，不把半截笔记写盘
             markdown = self._complete(
-                client, sys_prompt, markdown,
+                client, sys_prompt, markdown, job_id=job_id,
                 on_step=lambda r: self._progress(
                     job_id, _pct(96, 99, r / CONTINUE_MAX_ROUNDS),
                     f"续写补全 {r}/{CONTINUE_MAX_ROUNDS}"))
@@ -851,9 +859,31 @@ class NoteService:
             log.exception("被拦素材落盘失败 job=%s chunk=%s", job_id, chunk.get("index"))
             return ""
 
+    @staticmethod
+    def _dump_dropped(job_id: str, drops, stage: str,
+                      chunk: Optional[dict] = None) -> str:
+        """自动剔除的行单独落盘，提示词里少掉的段落用户能逐条核对。"""
+        if not drops:
+            return ""
+        try:
+            folder = paths.logs_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            index = (chunk or {}).get("index") or 0
+            target = folder / (f"note_policy_dropped_{job_id or 'job'}"
+                               f"_{stage}_c{index}.txt")
+            body = "\n\n".join(f"[第 {rec.idx} 行] {rec.reason}\n{rec.text}"
+                                 for rec in drops)
+            target.write_text(body, encoding="utf-8")
+            log.warning("内容策略拦截自动剔除 %d 行已落盘 job=%s stage=%s -> %s",
+                        len(drops), job_id, stage, target)
+            return str(target)
+        except Exception:
+            log.exception("自动剔除记录落盘失败 job=%s stage=%s", job_id, stage)
+            return ""
+
     @classmethod
     def _policy_note(cls, stage: str, chunk: Optional[dict] = None,
-                     job_id: str = "") -> NoteError:
+                     job_id: str = "", drops: Optional[list] = None) -> NoteError:
         """内容安全策略拦截 → 能照着改的提示。
 
         模型拒的是某一片素材本身，光说「HTTP 400」和素材长度没有关系，用户没法下手。
@@ -867,6 +897,10 @@ class NoteService:
             where = stage
             chunk = None
         tips = ""
+        if drops:
+            listed = "\n".join(f"第 {rec.idx} 行（{rec.reason}）" for rec in drops[:6])
+            tips += (f"\n\n已自动剔除以下 {len(drops)} 行后仍被拦截，可以继续删改这些段落："
+                     f"\n{listed}")
         if chunk:
             rows = chunk.get("rows") or []
             chars = chunk.get("chars") or sum(len(str(t or "")) for _, t in rows)
@@ -886,7 +920,7 @@ class NoteService:
             f"请删改这段内容、换一份素材或换模型后重试{tips}", "content_policy")
 
     def _merge(self, client: LLMClient, prompt: str, parts: list[tuple[int, str]],
-               on_step=None) -> str:
+               on_step=None, job_id: str = "") -> str:
         """多级归并：一次最多 MERGE_BATCH 份，超过则先分组归并再归并。"""
         batch = MERGE_BATCH
         level = 0
@@ -897,45 +931,57 @@ class NoteService:
             merged: list[tuple[int, str]] = []
             groups = [parts[i:i + batch] for i in range(0, len(parts), batch)]
             for group in groups:
-                merged.append((len(merged) + 1,
-                               _chat_soft(client,
-                                          [{"role": "system", "content": prompt},
-                                           {"role": "user", "content": NP.build_merge_user(group)}],
-                                          0.1)))
+                _text, _drops = soft_chat_with_drop(
+                    lambda msgs: _chat_soft(client, msgs, 0.1),
+                    [{"role": "system", "content": prompt},
+                     {"role": "user", "content": NP.build_merge_user(group)}],
+                    suspects=_POLICY_SUSPECTS, tag=f"候选池归并 L{level}")
+                self._dump_dropped(job_id, _drops, "merge")
+                merged.append((len(merged) + 1, _text))
                 done += 1
                 if on_step:
                     on_step(min(0.9, done / total_rounds))
             parts = merged
             if level > 4:  # 防御：极端长文不再无限分层
                 break
-        pool = _chat_soft(client,
-                          [{"role": "system", "content": prompt},
-                           {"role": "user", "content": NP.build_merge_user(parts)}],
-                          0.1)
+        pool, _drops = soft_chat_with_drop(
+            lambda msgs: _chat_soft(client, msgs, 0.1),
+            [{"role": "system", "content": prompt},
+             {"role": "user", "content": NP.build_merge_user(parts)}],
+            suspects=_POLICY_SUSPECTS, tag="候选池归并")
+        self._dump_dropped(job_id, _drops, "merge")
         if on_step:
             on_step(1.0)
         return pool
 
     def _reduce(self, client: LLMClient, prompt: str, rows, topic: str, duration: float,
-                pool: str, stream: bool = False, on_delta=None) -> str:
+                pool: str, stream: bool = False, on_delta=None,
+                job_id: str = "") -> str:
         user = NP.build_reduce_user(rows, topic, duration, pool=pool)
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": user}]
         if stream and len(user) <= MAX_STREAM_POOL:
             collected: list[str] = []
             total_est = max(2000, len(rows) * 8)  # 仅用于进度比例的粗估
-            for piece in client.chat_stream(messages, temperature=0.3):
-                collected.append(piece)
-                if on_delta:
-                    on_delta(min(1.0, len("".join(collected)) / total_est))
-            return "".join(collected)
-        text = _chat_soft(client, messages, 0.3)
+            try:
+                for piece in client.chat_stream(messages, temperature=0.3):
+                    collected.append(piece)
+                    if on_delta:
+                        on_delta(min(1.0, len("".join(collected)) / total_est))
+                return "".join(collected)
+            except LLMContentPolicyError:
+                # 流式被拦没有中间态可用，退回非流式按行剔除重发整篇
+                log.warning("成篇流式被内容策略拦截，退回非流式剔除重试 job=%s", job_id)
+        text, _drops = soft_chat_with_drop(
+            lambda msgs: _chat_soft(client, msgs, 0.3), messages,
+            suspects=_POLICY_SUSPECTS, tag="成篇生成")
+        self._dump_dropped(job_id, _drops, "reduce")
         if on_delta:
             on_delta(1.0)
         return text
 
     def _complete(self, client: LLMClient, prompt: str, markdown: str,
-                  on_step=None) -> str:
+                  on_step=None, job_id: str = "") -> str:
         """成篇后兜住末句：不完整就带尾部上下文续写，直到收束或到上限。
 
         续写只补尾巴，不重跑成篇，避免整篇重写。到上限仍不完整就显式报错，
@@ -949,12 +995,13 @@ class NoteService:
                 on_step(round_no)
             log.warning("Key 笔记末句不完整，发起续写 %d/%d 当前 %d 字",
                         round_no, CONTINUE_MAX_ROUNDS, len(text))
-            extra = _chat_soft(
-                client,
+            extra, _drops = soft_chat_with_drop(
+                lambda msgs: _chat_soft(client, msgs, 0.3),
                 [{"role": "system", "content": prompt},
                  {"role": "user",
                   "content": NP.build_continue_user(text, CONTINUE_TAIL_CHARS)}],
-                0.3)
+                suspects=_POLICY_SUSPECTS, tag="续写补全")
+            self._dump_dropped(job_id, _drops, "continue")
             extra = self._clean(extra)
             merged = _stitch(text, extra)
             if merged == text:      # 模型没给出新内容，再问也是重复
