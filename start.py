@@ -37,17 +37,27 @@ from app.infra import shutdown_cleanup as cleanup  # noqa: E402
 ROOT = dev_launcher.repo_root()
 
 
-def cleanup_existing() -> dict:
+def cleanup_existing(ports=None) -> dict:
     """启动前清场：先清端口再启动。
+
+    ``ports`` 缺省是全停口径；传入端口列表时只清这几个端口，连带不动引擎
+    与 vite dev server，给 ``--ui-only``（只起界面）用。
 
     端口清单统一从 shutdown_cleanup.app_ports() 取（7860 / 8080 / 8081 / 8082，
     开发态追加 vite dev 的 5173），判定规则与 stop-whisper.bat 完全一致：
     只结束能证明属于本应用的进程，归属不明的只报告不动手。
     """
     t0 = time.time()
-    ports = cleanup.app_ports(str(ROOT), include_dev=True)
-    print(f"[声落成字] 检查端口 {'、'.join(str(p) for p in ports)}")
-    result = cleanup.stop_all(root=str(ROOT), ports=ports, wait_sec=8.0, include_dev=True)
+    if ports is None:
+        ports = cleanup.app_ports(str(ROOT), include_dev=True)
+        print(f"[声落成字] 检查端口 {'、'.join(str(p) for p in ports)}")
+        result = cleanup.stop_all(root=str(ROOT), ports=ports, wait_sec=8.0,
+                                  include_dev=True)
+    else:
+        ports = list(ports)
+        print(f"[声落成字] 检查端口 {'、'.join(str(p) for p in ports)}（引擎不动）")
+        result = cleanup.stop_all(root=str(ROOT), ports=ports, wait_sec=8.0,
+                                  include_dev=False, include_engines=False)
     print(cleanup.report(result))
     gone = cleanup.clear_engine_pid_files(str(ROOT))
     if gone:
@@ -101,10 +111,53 @@ def open_browser(url: str) -> bool:
     return False
 
 
+def run_ui_only(no_browser: bool = False) -> int:
+    """只启动网页界面，不拉起 whisper-server 引擎。
+
+    与全量启动的差别有两处：只清网页服务这一个端口，引擎与 vite dev 不受影响；
+    已有健康的网页服务时直接开浏览器，不再重复拉起（重复拉起会撞 10048）。
+    """
+    port = dev_launcher.ui_port()
+    url = dev_launcher.web_url(port)
+
+    if dev_launcher.wait_health(url, timeout=3.0):
+        print(f"[声落成字] 网页服务已在运行：{url}")
+        print("[声落成字] 直接打开，不重复启动。")
+        if not no_browser:
+            open_browser(url)
+        return 0
+
+    cleanup_existing(ports=[port])
+    started = start_frontend()
+    if not started:
+        print()
+        print("[声落成字] 网页服务未起来，启动未完成。")
+        print("[声落成字] 先双击 stop-whisper.bat 清干净，再试一次。")
+        return 1
+    if not no_browser:
+        open_browser(started)
+    print()
+    print("=" * 50)
+    print("  声落成字 网页界面 已就绪")
+    print(f"  网页地址：{started}")
+    print("  引擎未启动：要转写请在界面里点「启动服务」，或改用 start-whisper.bat。")
+    print()
+    print("  关闭此窗口不会停止服务。停止请双击 stop-whisper.bat。")
+    print("=" * 50)
+    print()
+    return 0
+
+
 def main() -> int:
+    flags = set(sys.argv[1:])
+    ui_only = "--ui-only" in flags
+    no_browser = "--no-browser" in flags
+
     print("=" * 50)
-    print("  声落成字 一键启动器")
+    print("  声落成字 网页界面启动器" if ui_only else "  声落成字 一键启动器")
     print("=" * 50)
+    if ui_only:
+        return run_ui_only(no_browser=no_browser)
 
     # 1) 先清端口再启动
     cleanup_existing()
@@ -124,8 +177,9 @@ def main() -> int:
         print("[声落成字] 网页服务未起来，启动未完成。")
         return 1
 
-    # 4) 网页服务无论是新起还是本来就在跑，都把页面拉起来
-    open_browser(url)
+    # 4) 网页服务无论是新起还是本来就在跑，都把页面拉起来（--no-browser 跳过）
+    if not no_browser:
+        open_browser(url)
 
     engine = dev_launcher.DEFAULT_ENGINE_PORT
     try:

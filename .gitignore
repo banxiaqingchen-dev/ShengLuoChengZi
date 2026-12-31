@@ -66,7 +66,7 @@ docs/*
 !docs/UI_BLUEPRINT.md
 
 # ----- 不得入库的本地产物 -----
-_backup/
+_backup*/
 *.bak_*
 codegraph.json
 assets/candidates/

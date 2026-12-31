@@ -1,21 +1,24 @@
 @echo off
-REM ---------------------------------------------------------------
-REM  声落成字 - 只启动网页界面（不起引擎）
-REM  Double-click this file, or run from anywhere.
-REM  The engine (whisper-server) is started separately by the
-REM  "start-whisper.bat" launcher or by the sidebar button in UI.
-REM ---------------------------------------------------------------
-chcp 65001 >nul
+chcp 65001 >nul 2>&1
+setlocal
 cd /d "%~dp0"
-
-if not exist "%~dp0web\venv\Scripts\python.exe" (
-  echo [ERROR] venv python not found: web\venv\Scripts\python.exe
+set PYTHONIOENCODING=utf-8
+set "PY=%~dp0web\venv\Scripts\python.exe"
+if not exist "%PY%" (
+  echo [ERR] 未找到 Python: %PY%
+  echo 请确认 web\venv 目录存在。
   pause
   exit /b 1
 )
-
-"%~dp0web\venv\Scripts\python.exe" "%~dp0app\main.py" --no-browser %*
-
+echo [声落成字] 只启动网页界面，不拉起引擎
 echo.
-echo [INFO] UI stopped. Press any key to close this window.
-pause >nul
+"%PY%" -X utf8 "%~dp0start.py" --ui-only %*
+set RC=%ERRORLEVEL%
+echo.
+if "%RC%"=="0" (
+  echo [OK] 网页界面已就绪。关闭本窗口不会停止服务，停止请双击 stop-whisper.bat。
+) else (
+  echo [WARN] 启动未完成，见上面明细。
+)
+pause
+exit /b %RC%
