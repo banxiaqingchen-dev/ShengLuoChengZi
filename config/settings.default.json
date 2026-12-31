@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "paths": {
+    "models_dir": "models",
+    "runtimes_dir": "runtimes",
+    "ffmpeg_bin": "third_party/ffmpeg/bin/ffmpeg.exe",
+    "ffprobe_bin": "third_party/ffmpeg/bin/ffprobe.exe",
+    "data_dir": "data",
+    "ico_path": "whisper.ico"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "batch_port": 8080,
+    "realtime_port": 8081,
+    "llama_port": 8082,
+    "ui_port": 7860,
+    "auto_port_fallback": true,
+    "timeout_sec": 600
+  },
+  "hardware": {
+    "preferred_backend": "auto",
+    "cpu_fallback": true,
+    "gpu_device_index": 0,
+    "threads": 0,
+    "run_benchmark_on_detect": false,
+    "crispasr_gpu_mode": "auto",
+    "crispasr_workers": "auto",
+    "crispasr_align_workers": "auto"
+  },
+  "models": {
+    "default_model": "ggml-base.bin",
+    "default_whisper_model": "ggml-base.bin",
+    "default_crispasr_model": "",
+    "realtime_model": "small",
+    "vad_model": "ggml-silero-v5.1.2.bin"
+  },
+  "update": {
+    "auto_check": true,
+    "auto_download": false,
+    "check_on_startup": true,
+    "interval_days": 7,
+    "keep_backup_on_replace": true,
+    "sources": [
+      "hf-mirror",
+      "hf",
+      "github"
+    ],
+    "custom_source": ""
+  },
+  "download": {
+    "max_retries": 3,
+    "retry_delay_sec": 5,
+    "concurrent_chunks": 4,
+    "verify_sha256": true
+  },
+  "transcribe": {
+    "language": "auto",
+    "temperature": 0.0,
+    "best_of": 1,
+    "beam_size": 5,
+    "vad": true,
+    "dtw": false,
+    "keep_audio": false,
+    "prompt": "",
+    "subtitle_max_chars": 18,
+    "subtitle_max_duration": 8.0
+  },
+  "media": {
+    "long_media_chunk_min": 20.0,
+    "chunk_overlap_sec": 2.0
+  },
+  "realtime": {
+    "window_sec": 5.0,
+    "overlap_sec": 1.0,
+    "flush_interval_sec": 15,
+    "max_buffer_items": 200,
+    "capture_source": "loopback",
+    "use_prompt_context": true,
+    "low_latency_model": "small"
+  },
+  "replace": {
+    "rules": [],
+    "apply_to_all_formats": true,
+    "case_sensitive": false,
+    "use_regex": false
+  },
+  "termfix": {
+    "enabled": true,
+    "near": true,
+    "near_ratio": 90.0,
+    "auto_kinds": [
+      "merge",
+      "brand"
+    ],
+    "protect": []
+  },
+  "glossary": {
+    "enabled": true,
+    "prompt_autofill": true,
+    "prompt_limit": 18,
+    "prompt_max_chars": 200,
+    "force_guard": false,
+    "custom": {}
+  },
+  "ui": {
+    "theme": "default",
+    "poll_interval_ms": 1000,
+    "max_table_rows": 50,
+    "show_stop_button": true
+  },
+  "logging": {
+    "level": "INFO",
+    "max_bytes": 5242880,
+    "backup_count": 5,
+    "forward_engine_stderr": true
+  },
+  "advanced": {
+    "enable_experimental": false,
+    "debug_snapshot": false
+  },
+  "note": {
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "DeepSeek V4.1 flash",
+    "timeout": 300,
+    "max_retries": 2
+  }
+}

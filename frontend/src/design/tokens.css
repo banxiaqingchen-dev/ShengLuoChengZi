@@ -1,0 +1,388 @@
+/* ══════════════════════════════════════════════════════════════════
+   声落成字 设计令牌 v6「Graphite Compact」
+
+   设计约束（2026-12-20 定稿，来自用户的前端设计规则）：
+   1. 字号全站最多四级，本项目取紧凑档：13 / 15 / 18 / 24
+      （后台工具、数据密集，按主界面判定后用同一档，不中途切换）
+      · 13 = 标签与元信息   · 15 = 正文与控件
+      · 18 = 区块小标题     · 24 = 页面标题（一页只出现一次）
+   2. 间距只用 8 的倍数（8/16/24/32/40/48），禁奇数与 12、20、28。
+   3. 小圆角（4/6/8），无渐变，全站一个主色，其余黑白灰。
+   4. 阴影只给弹窗、浮层等真实悬浮元素，卡片靠边框与留白分层。
+   5. 不嵌套卡片，分组靠留白。
+
+   使用方式：Tailwind 工具类 text-meta / text-body / text-title / text-page，
+   bg-canvas / text-ink-1 / border-line 等，底层全部指向这里的变量，
+   暗色切换无需改组件代码。
+   ══════════════════════════════════════════════════════════════════ */
+
+@import 'tailwindcss';
+
+/* 暗色走 class 策略（<html class="dark">），不用系统偏好自动切换，
+   这样用户可以在顶栏手动选亮/暗并持久化到 localStorage。 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ── 亮色（默认） ─────────────────────────────────────────── */
+:root {
+  /* 背景与边框 */
+  --ws-bg-canvas: #f4f6f9;
+  --ws-bg-surface: #ffffff;
+  --ws-bg-subtle: #edf0f5;
+  --ws-bg-hover: #f7f9fc;
+  --ws-border: #e2e7ee;
+  --ws-border-strong: #c9d2de;
+
+  /* 文字 */
+  --ws-ink-1: #0e1420;
+  --ws-ink-2: #47536b;
+  --ws-ink-3: #8a97ab;
+  --ws-ink-inverse: #ffffff;
+
+  /* 主色：全站唯一 */
+  --ws-accent: #4f46e5;
+  --ws-accent-hover: #4338ca;
+  --ws-accent-soft: #eef1fe;
+  --ws-accent-ring: rgba(79, 70, 229, 0.18);
+
+  /* 选区与查找命中（功能性信号色，不计入主色） */
+  --ws-selection-bg: #b9c4fb;
+  --ws-selection-ink: #101a35;
+  --ws-find-bg: #fee58a;
+  --ws-find-ink: #3a2d00;
+  --ws-find-current-bg: #f59e0b;
+  --ws-find-current-ink: #1b1300;
+
+  /* 语义状态色 */
+  --ws-success: #0e9f6e;
+  --ws-success-bg: #e8f7f0;
+  --ws-warning: #b45309;
+  --ws-warning-bg: #fdf6e7;
+  --ws-danger: #d92d20;
+  --ws-danger-bg: #fef0ef;
+  --ws-info: #0b79d0;
+  --ws-info-bg: #eaf4fd;
+
+  /* 动效：统一一条缓动曲线与两档时长。界面里不许出现各写各的 ease-in-out */
+  --ws-ease: cubic-bezier(0.2, 0, 0, 1);
+  --ws-dur-fast: 160ms;
+  --ws-dur-base: 200ms;
+
+  /* 阴影：只用于弹层、浮层、提示条 */
+  --ws-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --ws-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.07);
+  --ws-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --ws-shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.12);
+}
+
+/* ── 暗色 ─────────────────────────────────────────────────── */
+.dark {
+  --ws-bg-canvas: #0b0f16;
+  --ws-bg-surface: #11161f;
+  --ws-bg-subtle: #161c26;
+  --ws-bg-hover: #1a212c;
+  --ws-border: #232b37;
+  --ws-border-strong: #313b4b;
+
+  --ws-ink-1: #e7ebf2;
+  --ws-ink-2: #a3aec0;
+  --ws-ink-3: #6c7789;
+  --ws-ink-inverse: #0b0f16;
+
+  --ws-accent: #8b8cf7;
+  --ws-accent-hover: #a5a6ff;
+  --ws-accent-soft: #1b1f33;
+  --ws-accent-ring: rgba(139, 140, 247, 0.22);
+  --ws-selection-bg: #4c56b8;
+  --ws-selection-ink: #ffffff;
+
+  --ws-find-bg: #6b5410;
+  --ws-find-ink: #ffe9a8;
+  --ws-find-current-bg: #d97706;
+  --ws-find-current-ink: #0b0f16;
+
+  --ws-success: #34d399;
+  --ws-success-bg: #10251d;
+  --ws-warning: #f5b544;
+  --ws-warning-bg: #2a2113;
+  --ws-danger: #f87171;
+  --ws-danger-bg: #2a1618;
+  --ws-info: #60b7f7;
+  --ws-info-bg: #0f2233;
+
+  --ws-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --ws-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5);
+  --ws-shadow-md: 0 4px 14px rgba(0, 0, 0, 0.55);
+  --ws-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.6);
+
+  color-scheme: dark;
+}
+
+/* ── 与 Tailwind 桥接：inline 保证工具类引用变量而非固化成值 ── */
+@theme inline {
+  /* 颜色 */
+  --color-canvas: var(--ws-bg-canvas);
+  --color-surface: var(--ws-bg-surface);
+  --color-subtle: var(--ws-bg-subtle);
+  --color-hover: var(--ws-bg-hover);
+  --color-line: var(--ws-border);
+  --color-line-strong: var(--ws-border-strong);
+
+  --color-ink-1: var(--ws-ink-1);
+  --color-ink-2: var(--ws-ink-2);
+  --color-ink-3: var(--ws-ink-3);
+  --color-ink-inverse: var(--ws-ink-inverse);
+
+  --color-accent: var(--ws-accent);
+  --color-accent-hover: var(--ws-accent-hover);
+  --color-accent-soft: var(--ws-accent-soft);
+
+  --color-success: var(--ws-success);
+  --color-success-bg: var(--ws-success-bg);
+  --color-warning: var(--ws-warning);
+  --color-warning-bg: var(--ws-warning-bg);
+  --color-danger: var(--ws-danger);
+  --color-danger-bg: var(--ws-danger-bg);
+  --color-info: var(--ws-info);
+  --color-info-bg: var(--ws-info-bg);
+
+  /* 字号：四级，超出这四档即视为违规 */
+  --text-meta: 13px;
+  --text-meta--line-height: 1.5;
+  --text-body: 15px;
+  --text-body--line-height: 1.5;
+  --text-title: 18px;
+  --text-title--line-height: 1.4;
+  --text-page: 24px;
+  --text-page--line-height: 1.3;
+
+  /* 圆角：小圆角，Linear 基准 */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  /* 字体 */
+  --font-sans:
+    'Inter', -apple-system, 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI',
+    'PingFang SC', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, 'Courier New', monospace;
+
+  /* 阴影（只给浮层用，卡片不取） */
+  --shadow-xs: var(--ws-shadow-xs);
+  --shadow-sm: var(--ws-shadow-sm);
+  --shadow-md: var(--ws-shadow-md);
+  --shadow-lg: var(--ws-shadow-lg);
+}
+
+/* ── 基础层 ───────────────────────────────────────────────── */
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #app {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background: var(--ws-bg-canvas);
+    color: var(--ws-ink-1);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    /* 主题切换时轻微过渡，弱化闪烁 */
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  /* 焦点环：键盘可达性，鼠标点击不出现 */
+  :focus-visible {
+    outline: 2px solid var(--ws-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--ws-selection-bg);
+    color: var(--ws-selection-ink);
+  }
+
+  /* 滚动条：细、低调，暗色自动跟随。宽 8px 与 8 的倍数网格对齐 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ws-border-strong) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--ws-border-strong);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* ── 少量重复度高的组合，抽成类减少模板噪音 ───────────────── */
+@layer components {
+  .ws-focus-ring {
+    transition: border-color 160ms var(--ws-ease), box-shadow 160ms var(--ws-ease);
+  }
+  .ws-focus-ring:focus-within {
+    border-color: var(--ws-accent);
+    box-shadow: 0 0 0 3px var(--ws-accent-ring);
+  }
+
+  /* 表单控件容器：聚焦用 box-shadow 叠一圈 1px 同色，制造「描边变粗」的错觉，
+     避免真去改 border-width 引起 1px 位移。错误态光圈换成红色，量级一致。 */
+  .ws-field-box {
+    transition:
+      border-color 160ms var(--ws-ease),
+      box-shadow 160ms var(--ws-ease);
+  }
+  .ws-field-box:focus-within {
+    border-color: var(--ws-accent);
+    box-shadow:
+      0 0 0 1px var(--ws-accent),
+      0 0 0 4px var(--ws-accent-ring);
+  }
+  .ws-field-box.is-invalid:focus-within {
+    border-color: var(--ws-danger);
+    box-shadow:
+      0 0 0 1px var(--ws-danger),
+      0 0 0 4px rgba(217, 45, 32, 0.16);
+  }
+
+  /* 开关圆点位移与轨道底色：160ms，只动 transform 与 color */
+  .ws-switch span {
+    transition: transform 160ms var(--ws-ease);
+  }
+
+  /* 区间展开：用于「勾选后才出现的附加参数」，收起时高度归零 */
+  .ws-collapse {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition:
+      grid-template-rows 200ms var(--ws-ease),
+      opacity 200ms var(--ws-ease);
+  }
+  .ws-collapse > * {
+    overflow: hidden;
+  }
+  .ws-collapse.is-open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+}
+
+/* ── 语言级排版适配 ───────────────────────────────────────────
+   同一句文案换成英文普遍长 30%~60%，中文按两字一格排得紧，英文靠词间空格撑开。
+   不靠「把英文压到和中文一样短」来迁就布局，而是让容器在英文下自己让出空间：
+   1. 英文单独一套字体栈，去掉中文字体带来的字面差异
+   2. 侧栏按语言给宽度，英文最宽
+   3. 导航项、表头、按钮这类等高窄条允许换行并自动长高，不裁字
+   4. 英文长词允许断行，避免单个长单词把容器顶破
+   繁中与简中字宽一致，只调整侧栏一点点余量。 */
+html[lang='en'] body {
+  font-family: 'Inter', -apple-system, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  letter-spacing: 0;
+}
+
+html[lang='en'] .ws-sidebar {
+  width: 248px;
+}
+html[lang='zh-TW'] .ws-sidebar {
+  width: 228px;
+}
+
+/* 等高窄条在英文下改为「最小高度 + 自动换行」，中文下仍是一行 40px */
+html[lang='en'] .ws-nowrap-safe {
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: 1.25;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* 导航文字不再强制截断，英文两行也放得下 */
+html[lang='en'] .ws-nav-label {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* 表头与卡片小标题：英文允许折行，数字列仍保持单行 */
+html[lang='en'] th,
+html[lang='en'] .ws-wrap-ok {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* 按钮组在英文下允许换行，避免一排按钮被挤出容器 */
+html[lang='en'] .ws-btn-row {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+  /* 长文本容器：等宽、可滚动、行距舒适。
+     字号取最小号（13）：它属于数据密集视图，同一四级体系内。 */
+  .ws-text-panel {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.75;
+    white-space: pre-wrap;
+    word-break: break-word;
+    /* 桌面窗曾全局禁过 user-select，这里明确保证全文可选中复制片段 */
+    -webkit-user-select: text;
+    user-select: text;
+    cursor: text;
+  }
+
+  /* 全文查找命中标记：内容由 v-html 注入，拿不到 scoped 属性，故放全局组件层 */
+  .ws-find-hit {
+    border-radius: 4px;
+    padding: 0 2px;
+    background: var(--ws-find-bg);
+    color: var(--ws-find-ink);
+  }
+  .ws-find-hit.is-current {
+    background: var(--ws-find-current-bg);
+    color: var(--ws-find-current-ink);
+    box-shadow: 0 0 0 1px var(--ws-find-current-bg);
+  }
+
+
+/* 尊重系统「减少动态效果」：所有过渡与动画压到 1ms，
+   布局与状态照旧，只是不再播动画 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 1ms !important;
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

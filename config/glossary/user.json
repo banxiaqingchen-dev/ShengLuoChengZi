@@ -1,0 +1,144 @@
+{
+  "name": "user",
+  "description": "页面上新增的术语，自动维护；也可直接手改本文件",
+  "entries": [
+    {
+      "canonical": "Vibe Coding",
+      "variants": [
+        "氛围编程",
+        "WebCoding",
+        "Webholding",
+        "holding"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "PaaS",
+      "variants": [
+        "Pass"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "abbr",
+      "prompt": true
+    },
+    {
+      "canonical": "RAG",
+      "variants": [
+        "Reg",
+        "reg",
+        "RAM"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "abbr",
+      "prompt": true
+    },
+    {
+      "canonical": "Prompt",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "Token",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "Agent",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "System Prompt",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "Ad load",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "abbr",
+      "prompt": true
+    },
+    {
+      "canonical": "Function Calling",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "Coding",
+      "variants": [
+        "coiling"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "ai",
+      "prompt": true
+    },
+    {
+      "canonical": "UI",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "abbr",
+      "prompt": true
+    },
+    {
+      "canonical": "n8n",
+      "variants": [
+        "N八N"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "brand",
+      "prompt": true
+    },
+    {
+      "canonical": "Chatbot",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "归一",
+      "prompt": true
+    },
+    {
+      "canonical": "Workflow",
+      "variants": [],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "归一",
+      "prompt": true
+    },
+    {
+      "canonical": "A2A",
+      "variants": [
+        "AtoA",
+        "AAtoA"
+      ],
+      "tier": "auto",
+      "contexts": [],
+      "tag": "归一",
+      "prompt": true
+    }
+  ]
+}
