@@ -375,6 +375,21 @@ const statusText = computed(() =>
 
 const sortedItems = computed(() => [...store.items].sort((a, b) => a.order - b.order))
 
+/**
+ * 批次汇总卡片里进度条下方那一行。原来只透传后端 detail，
+ * 中途出现「正在补齐对齐失败块 0/12」时看不出属于哪一项，容易被当成上一项的残留。
+ * 现在带上序号、文件名与百分比，detail 退到括号里作补充说明。
+ */
+const currentLine = computed(() => {
+  const cur = store.current
+  if (!cur) return ''
+  const it = store.items.find((x) => x.idx === cur.idx)
+  const pct = Math.round(Math.min(100, Math.max(0, cur.percent)))
+  const head = [`#${cur.idx}`, it?.name || '', `${t('转写中')} ${pct}%`].filter(Boolean).join(' · ')
+  const detail = (cur.detail || '').trim()
+  return detail && detail !== t('转写中') ? `${head}（${detail}）` : head
+})
+
 const summary = computed(() => {
   const c = store.counts
   return [
@@ -633,7 +648,7 @@ onBeforeUnmount(() => {
             />
           </div>
           <p v-if="store.current" class="mt-2 text-meta leading-relaxed text-ink-3">
-            {{ store.current.detail || t('转写中') }}
+            {{ currentLine }}
           </p>
         </WsCard>
 

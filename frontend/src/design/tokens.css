@@ -248,7 +248,12 @@
   .ws-focus-ring {
     transition: border-color 160ms var(--ws-ease), box-shadow 160ms var(--ws-ease);
   }
-  .ws-focus-ring:focus-within {
+  /* 焦点环只在键盘操作时出现。原来这里用 :focus-within，只要元素或它的子元素
+     拿到焦点就画一圈紫色光晕，鼠标点完按钮框会一直留着，必须点别处才消失。
+     改成 :focus-visible 判断：元素自身被键盘聚焦，或容器内有子元素被键盘聚焦。
+     文本输入框不受影响，浏览器对输入类控件默认匹配 :focus-visible，打字时仍有提示。 */
+  .ws-focus-ring:focus-visible,
+  .ws-focus-ring:has(:focus-visible) {
     border-color: var(--ws-accent);
     box-shadow: 0 0 0 3px var(--ws-accent-ring);
   }

@@ -442,6 +442,19 @@ class BatchService:
                     "elapsed": float(snap.get("elapsed") or 0.0),
                     "eta": float(snap.get("eta") or 0.0),
                 }
+                # 运行中就把时长补进批次项。视频时长在任务提交时已由 ffprobe 探测过，
+                # 没必要等终态才回写，否则列表里正在跑的那行一直是「—」。
+                # 只在缺失时写一次，避免每次轮询都落盘。
+                if not cur.get("duration"):
+                    try:
+                        dv = float(snap.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        dv = 0.0
+                    if dv > 0:
+                        try:
+                            self._patch(batch.get("id"), cur.get("idx"), duration=dv)
+                        except Exception:  # noqa: BLE001 仅显示用，失败不阻断汇总
+                            logger.exception("运行中回写时长失败：%s", jid)
                 elapsed_current = float(snap.get("elapsed") or 0.0)
                 # eta 判空按 0 判，不按 None 判：两处快照都不会给 None（§14.6 第 8 条）
                 if str(snap.get("status") or "") == "inferring":
