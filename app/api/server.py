@@ -28,6 +28,7 @@ from app.api.routes import polish as r_polish
 from app.api.routes import replace as r_replace
 from app.api.routes import system as r_system
 from app.api.routes import transcribe as r_transcribe
+from app.api.routes import update as r_update
 from app.infra import paths
 from app.infra.config_store import get_config
 from app.infra.logging_setup import setup_logging
@@ -184,6 +185,7 @@ def create_app() -> FastAPI:
     app.include_router(r_polish.router, prefix="/api")
     app.include_router(r_interview.router, prefix="/api")
     app.include_router(r_batch.router, prefix="/api")
+    app.include_router(r_update.router, prefix="/api")
 
     @app.get("/api/health")
     async def health() -> dict:

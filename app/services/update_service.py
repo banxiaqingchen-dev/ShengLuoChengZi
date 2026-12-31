@@ -1,0 +1,418 @@
+"""程序自身的更新检测（与模型更新是两件事）。
+
+`model_service.check_updates()` 管 ggml 权重，这里管程序安装包本身：读本仓库
+GitHub Releases 的最新一条，与 `app.__version__` 比对，有新版就交给界面弹窗。
+
+三条边界：
+- 来源固定为本仓库（`app_update.repo`，默认本仓库），不接受任何外部传入 URL。
+  这不是通用下载器，避免被当成任意文件落地通道。
+- 下载只落到 `data/updates/`，先写 `.part` 再改名，并校验字节数与资产声明一致。
+  半截文件不会被当成安装包。
+- 安装只调起安装向导（Inno Setup），**不静默替换**。程序正在运行时静默覆盖
+  会在文件占用上失败，留下半装状态；交给安装器自己请求关闭程序，用户能看到
+  每一步。开发态（非打包）只回报路径，由人手动运行。
+
+检查结果有内存缓存与磁盘缓存两层（默认 6 小时）：GitHub 未认证 API 每小时
+只有 60 次，界面每次启动都打一遍会撞限流。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import requests
+
+from app import __version__
+from app.i18n import t
+from app.infra import paths
+from app.infra.config_store import get_config
+
+_log = logging.getLogger(__name__)
+
+_GITHUB_API = "https://api.github.com/repos/{repo}/releases/latest"
+DEFAULT_REPO = "banxiaqingchen-dev/ShengLuoChengZi"
+_CHUNK = 1 << 20
+_CONNECT_TIMEOUT = 8
+_READ_TIMEOUT = 60
+
+
+def _ver_tuple(text: str) -> tuple[int, ...]:
+    """把 "v3.6.8" / "3.6.8-beta" 一类字符串取成数字元组。取不到数字按 0。"""
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(n) for n in nums[:4]) or (0,)
+
+
+def is_newer(latest: str, current: str) -> bool:
+    """latest 是否比 current 新。逐段比较，短的一段补 0。"""
+    a, b = _ver_tuple(latest), _ver_tuple(current)
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return a > b
+
+
+class UpdateService:
+    """更新检查、安装包下载与调起安装。进程内单例。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: Optional[dict] = None
+        self._cache_at = 0.0
+        self._dl: dict = {
+            "status": "idle", "received": 0, "total": 0,
+            "error": "", "path": "", "version": "",
+        }
+        self._dl_thread: Optional[threading.Thread] = None
+
+    # ── 配置 ────────────────────────────────────────────
+    def _cfg(self, key: str, default):
+        try:
+            return get_config().get(f"app_update.{key}", default)
+        except Exception:  # noqa: BLE001 配置读不到就用默认值
+            return default
+
+    @property
+    def repo(self) -> str:
+        return str(self._cfg("repo", DEFAULT_REPO) or DEFAULT_REPO)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._cfg("enabled", True))
+
+    @property
+    def cache_hours(self) -> float:
+        try:
+            return float(self._cfg("cache_hours", 6) or 6)
+        except (TypeError, ValueError):
+            return 6.0
+
+    def _proxies(self) -> Optional[dict]:
+        """GitHub 直连在部分网络下会超时，代理只从配置读，不猜系统代理。"""
+        raw = str(self._cfg("proxy", "") or "").strip()
+        if not raw:
+            return None
+        return {"http": raw, "https": raw}
+
+    def _ca_bundle(self) -> Optional[str]:
+        """CA 包路径：certifi 与 Windows 系统根合并后的 pem。
+
+        项目 venv 与打包态的 requests 都只用 certifi 的 cacert.pem，而本机链路
+        要验过 GitHub 得靠 Windows ROOT 库：实测同一地址 requests 报
+        CERTIFICATE_VERIFY_FAILED，`ssl.create_default_context()` 却是 200。
+        首次调用时合并一次写进 data/ca_bundle.pem，之后直接复用。
+        """
+        custom = str(self._cfg("ca_bundle", "") or "").strip()
+        if custom and Path(custom).is_file():
+            return custom
+        target = paths.data_dir() / "ca_bundle.pem"
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                return str(target)
+        except Exception:  # noqa: BLE001 读不到就当没缓存
+            pass
+
+        parts: list[str] = []
+        try:
+            import certifi
+
+            parts.append(Path(certifi.where()).read_text(encoding="utf-8", errors="ignore"))
+        except Exception as e:  # noqa: BLE001 没有 certifi 时只剩系统根
+            _log.warning("读取 certifi 失败：%s", e)
+
+        added = 0
+        try:
+            # 实测返回是 (DER 字节, 编码名, 信任标记) 三段
+            for item in ssl.enum_certificates("ROOT") or []:
+                der = item[0] if item and isinstance(item[0], (bytes, bytearray)) else None
+                if not der:
+                    continue
+                b64 = base64.encodebytes(bytes(der)).decode("ascii").replace("\n", "")
+                parts.append("-----BEGIN CERTIFICATE-----\n")
+                parts.extend(b64[i:i + 64] + "\n" for i in range(0, len(b64), 64))
+                parts.append("-----END CERTIFICATE-----\n")
+                added += 1
+        except Exception as e:  # noqa: BLE001 非 Windows 或枚举失败就退回默认
+            _log.warning("枚举系统根证书失败：%s", e)
+        if added == 0:
+            # 没有系统根，合并没意义，交给 requests 默认行为
+            return None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("".join(parts), encoding="utf-8")
+            _log.info("已合并 CA 包：%s（系统根 %d 张）", target, added)
+            return str(target)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("写 CA 包失败：%s", e)
+            return None
+
+    def _verify(self):
+        """requests 的 verify 参数：有合并包就用它，否则用默认 True。"""
+        bundle = self._ca_bundle()
+        return bundle if bundle else True
+
+    def _headers(self) -> dict:
+        return {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"Shengluo/{__version__}",
+        }
+
+    # ── 跳过版本与缓存的落盘 ────────────────────────────
+    def _state_file(self) -> Path:
+        return paths.data_dir() / "update_state.json"
+
+    def _load_state(self) -> dict:
+        try:
+            raw = self._state_file().read_text(encoding="utf-8")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001 状态文件坏了当作没有
+            return {}
+
+    def _save_state(self, state: dict) -> None:
+        try:
+            path = self._state_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 落盘失败不影响本次判断
+            _log.warning("写更新状态失败：%s", e)
+
+    def skipped_version(self) -> str:
+        return str(self._load_state().get("skipped_version") or "")
+
+    def skip(self, version: str) -> dict:
+        """用户点了「取消更新」。记下来，同一版本下次不再打扰。"""
+        ver = str(version or "").strip()
+        state = self._load_state()
+        state["skipped_version"] = ver
+        self._save_state(state)
+        with self._lock:
+            if self._cache:
+                self._cache["has_update"] = False
+                self._cache["suppressed"] = True
+        return {"ok": True, "skipped_version": ver}
+
+    # ── 检查 ────────────────────────────────────────────
+    def check(self, force: bool = False) -> dict:
+        """查最新版本。失败不抛异常，返回 ok=false 与原因，界面照常可用。"""
+        if not self.enabled:
+            return {"ok": False, "enabled": False, "current": __version__,
+                    "latest": "", "has_update": False, "suppressed": False,
+                    "notes": "", "html_url": "", "asset_name": "", "asset_size": 0,
+                    "download_url": "", "published_at": "", "cached": False,
+                    "error": ""}
+
+        fresh = False
+        with self._lock:
+            if self._cache and not force:
+                fresh = (time.time() - self._cache_at) < self.cache_hours * 3600
+                if fresh:
+                    out = dict(self._cache)
+                    out["cached"] = True
+                    return out
+
+        data = self._fetch_latest()
+        if data.get("ok"):
+            with self._lock:
+                self._cache = dict(data)
+                self._cache_at = time.time()
+            state = self._load_state()
+            state["last_check_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            state["last_latest"] = data.get("latest", "")
+            self._save_state(state)
+        return data
+
+    def _fetch_latest(self) -> dict:
+        url = _GITHUB_API.format(repo=self.repo)
+        base = {"ok": False, "enabled": True, "current": __version__, "latest": "",
+                "has_update": False, "suppressed": False, "notes": "", "html_url": "",
+                "asset_name": "", "asset_size": 0, "download_url": "",
+                "published_at": "", "cached": False, "error": ""}
+        try:
+            resp = requests.get(url, headers=self._headers(),
+                                timeout=_CONNECT_TIMEOUT, proxies=self._proxies(),
+                                verify=self._verify())
+        except requests.RequestException as e:
+            base["error"] = t("连接 GitHub 失败：{p1}（如需代理，请在 config/settings.json "
+                              "的 app_update.proxy 填写）", p1=e)
+            return base
+        if resp.status_code == 404:
+            base["error"] = t("仓库 {p1} 没有找到 Release", p1=self.repo)
+            return base
+        if resp.status_code != 200:
+            base["error"] = t("读取版本信息失败（HTTP {p1}）", p1=resp.status_code)
+            return base
+        try:
+            payload = resp.json()
+        except Exception as e:  # noqa: BLE001 返回体不是 JSON
+            base["error"] = t("读取版本信息失败：{p1}", p1=e)
+            return base
+
+        tag = str(payload.get("tag_name") or payload.get("name") or "").strip()
+        latest = tag.lstrip("vV") or tag
+        notes = str(payload.get("body") or "")
+        assets = [a for a in (payload.get("assets") or [])
+                  if str(a.get("name") or "").lower().endswith(".exe")]
+        asset = max(assets, key=lambda a: int(a.get("size") or 0)) if assets else None
+        if asset is None:
+            base["error"] = t("Release {p1} 里没有可用的安装包", p1=tag or latest)
+            base["latest"] = latest
+            return base
+
+        newer = is_newer(latest, __version__)
+        skipped = self.skipped_version()
+        base.update({
+            "ok": True,
+            "latest": latest,
+            "has_update": bool(newer and latest != skipped),
+            "suppressed": bool(newer and latest == skipped),
+            "notes": notes,
+            "html_url": str(payload.get("html_url") or ""),
+            "asset_name": str(asset.get("name") or ""),
+            "asset_size": int(asset.get("size") or 0),
+            "download_url": str(asset.get("browser_download_url") or ""),
+            "published_at": str(payload.get("published_at") or ""),
+            "error": "",
+        })
+        _log.info("更新检查：当前 %s，最新 %s，has_update=%s",
+                  __version__, latest, base["has_update"])
+        return base
+
+    # ── 下载 ────────────────────────────────────────────
+    def _target_dir(self) -> Path:
+        return paths.data_dir() / "updates"
+
+    def progress(self) -> dict:
+        with self._lock:
+            return dict(self._dl)
+
+    def start_download(self) -> dict:
+        """起后台线程下安装包。重复点不会叠加线程。"""
+        with self._lock:
+            if self._dl["status"] == "running":
+                return {"ok": True, "status": "running", **dict(self._dl)}
+        info = self.check()
+        if not info.get("ok"):
+            return {"ok": False, "status": "failed",
+                    "error": info.get("error") or t("没有可下载的更新")}
+        if not info.get("has_update"):
+            return {"ok": False, "status": "failed",
+                    "error": t("当前已是最新版本")}
+        target = self._target_dir() / info["asset_name"]
+        if target.is_file() and info.get("asset_size") and \
+                target.stat().st_size == int(info["asset_size"]):
+            with self._lock:
+                self._dl.update(status="done", received=target.stat().st_size,
+                                total=target.stat().st_size, error="",
+                                path=str(target), version=info.get("latest", ""))
+            return {"ok": True, "status": "done", **self.progress()}
+
+        with self._lock:
+            self._dl.update(status="running", received=0,
+                            total=int(info.get("asset_size") or 0), error="",
+                            path="", version=info.get("latest", ""))
+            thread = threading.Thread(target=self._download_worker, args=(dict(info),),
+                                      daemon=True, name="app-update-download")
+            self._dl_thread = thread
+        thread.start()
+        return {"ok": True, "status": "running", **self.progress()}
+
+    def _download_worker(self, info: dict) -> None:
+        name = str(info.get("asset_name") or "Shengluo_Setup.exe")
+        target_dir = self._target_dir()
+        part = target_dir / (name + ".part")
+        dest = target_dir / name
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with requests.get(info["download_url"], stream=True,
+                              headers={"User-Agent": f"Shengluo/{__version__}"},
+                              timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
+                              proxies=self._proxies(), verify=self._verify(),
+                              allow_redirects=True) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length")
+                            or info.get("asset_size") or 0)
+                with self._lock:
+                    self._dl["total"] = total
+                got = 0
+                with part.open("wb") as fh:
+                    for chunk in resp.iter_content(_CHUNK):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        got += len(chunk)
+                        with self._lock:
+                            self._dl["received"] = got
+            expect = int(info.get("asset_size") or 0)
+            actual = part.stat().st_size
+            if expect and actual != expect:
+                raise RuntimeError(t("安装包大小不符：期望 {p1} B，实际 {p2} B",
+                                     p1=expect, p2=actual))
+            if dest.exists():
+                dest.unlink()
+            part.replace(dest)
+            with self._lock:
+                self._dl.update(status="done", received=actual,
+                                total=actual or got, error="", path=str(dest))
+            _log.info("安装包已下载：%s（%d B）", dest, actual)
+        except Exception as e:  # noqa: BLE001 下载失败只在界面提示
+            _log.warning("下载安装包失败：%s", e)
+            with self._lock:
+                self._dl.update(status="failed", error=t("下载失败：{p1}", p1=e))
+            try:
+                part.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001 清临时文件失败无所谓
+                pass
+
+    # ── 安装 ────────────────────────────────────────────
+    def install(self) -> dict:
+        """调起安装向导。不静默、不主动退出，交给安装器请求关闭程序。"""
+        prog = self.progress()
+        path = Path(prog.get("path") or "")
+        if prog.get("status") != "done" or not path.is_file():
+            return {"ok": False, "mode": "none",
+                    "message": t("没有待安装的安装包，请先下载")}
+        if not getattr(sys, "frozen", False):
+            return {"ok": True, "mode": "manual", "path": str(path),
+                    "message": t("已下载安装包。当前是源码运行，不自动安装，"
+                                 "请手动运行：{p1}", p1=str(path))}
+        try:
+            # /CLOSEAPPLICATIONS 让安装器自己请求关闭正在运行的实例，
+            # /NORESTART 不重启系统。不带 /SILENT，用户能看到每一步。
+            subprocess.Popen([str(path), "/CLOSEAPPLICATIONS", "/NORESTART"],
+                             close_fds=True)
+        except Exception as e:  # noqa: BLE001
+            _log.warning("调起安装包失败：%s", e)
+            return {"ok": False, "mode": "failed", "path": str(path),
+                    "message": t("调起安装包失败：{p1}", p1=e)}
+        _log.info("已调起安装向导：%s", path)
+        return {"ok": True, "mode": "launched", "path": str(path),
+                "message": t("安装向导已启动，按提示完成后重新打开程序")}
+
+    # ── 一次性取全量状态 ────────────────────────────────
+    def state(self) -> dict:
+        check = self.check()
+        return {"current": __version__,
+                "enabled": self.enabled,
+                "repo": self.repo,
+                "check": check,
+                "download": self.progress()}
+
+
+_shared: Optional[UpdateService] = None
+
+
+def get_update_service() -> UpdateService:
+    global _shared
+    if _shared is None:
+        _shared = UpdateService()
+    return _shared

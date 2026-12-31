@@ -1120,3 +1120,44 @@ export interface BatchDeleteResult {
   batch_id?: string
   message?: string
 }
+
+/** 程序更新检查结果（/api/update/check） */
+export interface UpdateCheck {
+  ok: boolean
+  enabled: boolean
+  /** 本机版本 */
+  current: string
+  /** 远端最新版本，取不到时为空 */
+  latest: string
+  has_update: boolean
+  /** 用户点过「取消更新」，同一版本不再提示 */
+  suppressed: boolean
+  /** Release 正文，纯 Markdown 文本 */
+  notes: string
+  html_url: string
+  asset_name: string
+  asset_size: number
+  download_url: string
+  published_at: string
+  /** 命中 6 小时缓存 */
+  cached: boolean
+  error: string
+}
+
+/** 安装包下载进度 */
+export interface UpdateDownload {
+  status: 'idle' | 'running' | 'done' | 'failed' | string
+  received: number
+  total: number
+  error: string
+  path: string
+  version: string
+}
+
+/** 调起安装的结果：manual = 源码运行只回报路径 */
+export interface UpdateInstall {
+  ok: boolean
+  mode: 'none' | 'manual' | 'launched' | 'failed' | string
+  path?: string
+  message: string
+}

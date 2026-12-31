@@ -16,7 +16,7 @@ __all__ = [
     "RuleIn", "RulesIn", "PreviewOut", "ActionResult",
     "JobListItem", "TextOut", "RulesetIn", "RulesetOut",
     "FixIn", "HardwareApplyIn", "MigrateIn", "DownloadIn",
-    "SettingsPatchIn", "EngineModelIn",
+    "SettingsPatchIn", "EngineModelIn", "UpdateSkipIn",
 ]
 
 
@@ -865,3 +865,10 @@ class InterviewDeleteOut(BaseModel):
     restored: str = ""
     has_more: bool = False
     left: int = 0
+
+
+# ── 程序更新 ────────────────────────────────────────────
+class UpdateSkipIn(BaseModel):
+    """记录「取消更新」的版本号：同一版本下次启动不再弹窗。"""
+
+    version: str = ""

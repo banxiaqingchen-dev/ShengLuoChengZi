@@ -9,8 +9,10 @@ import { computed, onMounted } from 'vue'
 
 import WsButton from '@/components/WsButton.vue'
 import WsIcon from '@/components/WsIcon.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
 import WsToast from '@/components/WsToast.vue'
 import type { IconName } from '@/components/WsIcon.vue'
+import { bootUpdateCheck } from '@/composables/useUpdate'
 import { currentLang, initI18n, useI18n } from '@/i18n'
 import { DEV_PAGES, PAGES, useAppStore } from '@/stores/app'
 import type { PageKey } from '@/stores/app'
@@ -73,6 +75,9 @@ onMounted(() => {
   void bootNote()
   // 精校同样是后台任务：启动时先拉一次状态，跑到一半切走再回来也能接上。
   void bootPolish()
+  // 程序自身更新：延迟几秒再查，别和首屏渲染、后端就绪抢带宽。
+  // 有新版才弹窗，检查失败（离线、GitHub 不通）静默，不打扰正在干活的人。
+  bootUpdateCheck()
   // 关闭页面或窗口时请求卸载千问模型。sendBeacon 在页面卸载阶段仍可发出，
   // 但它带不了自定义头，语言只能走 query 传给后端中间件；
   // 后端 lifespan 退出时也有一层兜底（桌面窗模式未必触发 beforeunload）。
@@ -215,6 +220,9 @@ async function bootPolish() {
         </div>
       </main>
     </div>
+
+    <!-- 更新提示：有新版才渲染，挂在 body 上覆盖整窗 -->
+    <UpdateDialog />
 
     <WsToast />
   </div>

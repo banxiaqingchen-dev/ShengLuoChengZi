@@ -59,6 +59,9 @@ import type {
   TermFixApplyResult,
   TermFixPlan,
   TranscribeOptions,
+  UpdateCheck,
+  UpdateDownload,
+  UpdateInstall,
 } from './types'
 
 import { currentLang, t } from '@/i18n'
@@ -422,6 +425,12 @@ export const api = {
     before?: number
     after?: number
   }) => put<InterviewKeywords>('/api/interview/keywords', payload),
+  updateCheck: (force = false) => get<UpdateCheck>(`/api/update/check?force=${force}`),
+  updateSkip: (version: string) =>
+    post<{ ok: boolean; skipped_version: string }>('/api/update/skip', { version }),
+  updateDownload: () => post<UpdateDownload>('/api/update/download'),
+  updateProgress: () => get<UpdateDownload>('/api/update/download/progress'),
+  updateInstall: () => post<UpdateInstall>('/api/update/install'),
 }
 
 /**

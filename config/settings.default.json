@@ -47,6 +47,14 @@
     ],
     "custom_source": ""
   },
+  "app_update": {
+    "enabled": true,
+    "check_on_startup": true,
+    "repo": "banxiaqingchen-dev/ShengLuoChengZi",
+    "proxy": "",
+    "cache_hours": 6,
+    "ca_bundle": ""
+  },
   "download": {
     "max_retries": 3,
     "retry_delay_sec": 5,
