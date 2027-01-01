@@ -53,6 +53,14 @@ _GPU_FALLBACK_MARK = "no GPU found"
 # 单个任务里最多为抢回 GPU 重启几次引擎，避免 GPU 真不可用时每片都重启拖死
 _RECLAIM_MAX = 2
 
+#: whisper 通道是否把术语表注入 initial_prompt。2027-01-01 起关闭。
+#: 理由：whisper 的 prompt 是「接着写」的正文前文，224 token 装不下全量术语，
+#: 塞进去既挤掉真实上下文，又会把术语表原文念进分段。术语纠错改由词表正文
+#: 固化（_glossary_pass）与 termfix 自投票承担，两者都不依赖这条注入。
+#: qwen3 不受影响，它走 set_hotwords 的 system turn 偏置，见 _glossary_hotwords。
+#: 要恢复注入把这里改回 True。
+GLOSSARY_PROMPT_INJECT = False
+
 
 class CancelledError(Exception):
     """任务被用户取消（内部控制流，不作为错误上报）。"""
@@ -380,9 +388,10 @@ class JobRunner:
     def _prompt_injected(self, job: Job):
         """把内置词表并进 options.initial_prompt（不改 Job 本体，返回浅拷贝）。
 
-        whisper 系的 prompt 是真正的解码前文，不会把自己复述出来，词表走这条路
-        能直接压住音译。qwen3 的 set_ask 是「接着写」的语境，会把词表念进正文，
-        所以 qwen3 一律走热词通道，见 _infer_crispasr。
+        ★ 注入已按需求停用（GLOSSARY_PROMPT_INJECT=False），本方法现在等价于
+        只返回中英提示。保留合并逻辑，开关打开即恢复。
+        qwen3 的 set_ask 是「接着写」的语境，会把词表念进正文，所以 qwen3 一律
+        走热词通道，见 _infer_crispasr。
         """
         import copy
 
@@ -439,7 +448,12 @@ class JobRunner:
 
         只在用户自带提示词不长时追加（whisper 的 prompt 窗口约 224 token），
         写满就不再挤占，避免为了加词反而丢上下文。
+
+        ★ 2027-01-01 起默认停用，见模块常量 GLOSSARY_PROMPT_INJECT。方法保留
+        只为回退，开关打开即恢复原有行为。
         """
+        if not GLOSSARY_PROMPT_INJECT:
+            return base
         try:
             from app.core import glossary as gl
 
@@ -799,6 +813,9 @@ class JobRunner:
                 "final": bool(stats.get("final")),
                 "suggested_prompt": _gl.prompt_terms(entries),
                 "prompt_terms": [e.canonical for e in entries if e.prompt],
+                # 实际送进 qwen3 热词通道的词序（与 _glossary_hotwords 同一口径）
+                "hotword_terms": _gl.hotword_budget(entries)["words"],
+                "prompt_inject": GLOSSARY_PROMPT_INJECT,
                 "custom": dict(cfg.get("custom") or {}),
                 "scanned_at": time.time(),
             }

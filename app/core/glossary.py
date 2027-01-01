@@ -3,7 +3,7 @@
 与 core.termfix 的分工：
 - termfix 只吃本文自身，解决「同一术语在这一篇里被写成几种形态」的自投票统一；
 - glossary 吃外部正确答案（内置词表 + 用户词表），解决「这一篇里全都写错了」：
-  氛围编程 → Vibe Coding、WebCoding → Vibe Coding、ADload → Ad load、
+  氛围编程 → Vibe Coding、WebCoding → Vibe Coding、
   Pass → PaaS、Reg → RAG，前两类是形态与音译误识，后两类是近形误识。
 
 两级置信度（决定能不能自动改）：
@@ -67,8 +67,11 @@ class GlossaryEntry:
     #: guard 级的邻域证据词：命中处前后 8 字内出现其一，才认定是术语
     contexts: tuple = ()
     tag: str = ""
-    #: 是否进「提示词自举」清单（越靠前越先被塞进 prompt）
+    #: 是否进 whisper 的「提示词自举」清单（224 token 前文窗口，装不下多少）
     prompt: bool = False
+    #: 是否进 qwen3 的「热词偏置」通道（system turn，不吃前文窗口，容量大）
+    #: 与 prompt 分开两个标记：同一条术语可能在一条通道里有害、在另一条里有用
+    hotword: bool = True
 
     @property
     def key(self) -> str:
@@ -77,9 +80,11 @@ class GlossaryEntry:
 
 
 def _e(canonical: str, variants: Iterable[str], tier: str = TIER_AUTO,
-       contexts: Iterable[str] = (), tag: str = "ai", prompt: bool = False) -> GlossaryEntry:
+       contexts: Iterable[str] = (), tag: str = "ai", prompt: bool = False,
+       hotword: bool = True) -> GlossaryEntry:
     return GlossaryEntry(canonical=canonical, variants=tuple(variants), tier=tier,
-                         contexts=tuple(contexts), tag=tag, prompt=prompt)
+                         contexts=tuple(contexts), tag=tag, prompt=prompt,
+                         hotword=hotword)
 
 
 # ── 内置词表 ───────────────────────────────────────────────
@@ -96,11 +101,15 @@ DEFAULT_ENTRIES: tuple = (
     _e("Prompt Engineering", (r"prompt[\s_\-]*engineering",), prompt=True),
     _e("Fine-tuning", (r"fine[\s_\-]*tuning", r"finetuning"), prompt=True),
     _e("Multimodal", (r"multi[\s_\-]*modal",)),
-    _e("Transformer", (r"transformer",), TIER_GUARD),
-    _e("Embedding", (r"embedding",), TIER_GUARD, ("向量", "索引", "召回", "检索", "模型")),
-    _e("Token", (r"token",), TIER_GUARD, ("上下文", "计费", "长度", "窗口", "消耗")),
-    _e("Agent", (r"agent",), TIER_GUARD, ("智能体", "工作流", "编排", "工具", "调用")),
-    _e("Prompt", (r"prompt",), TIER_GUARD, ("提示词", "指令", "工程", "模板")),
+    _e("Transformer", (r"transformer",), TIER_GUARD, hotword=False),
+    _e("Embedding", (r"embedding",), TIER_GUARD, ("向量", "索引", "召回", "检索", "模型"),
+       hotword=False),
+    _e("Token", (r"token",), TIER_GUARD, ("上下文", "计费", "长度", "窗口", "消耗"),
+       hotword=False),
+    _e("Agent", (r"agent",), TIER_GUARD, ("智能体", "工作流", "编排", "工具", "调用"),
+       hotword=False),
+    _e("Prompt", (r"prompt",), TIER_GUARD, ("提示词", "指令", "工程", "模板"),
+       hotword=False),
     _e("RAG", (r"rag",), prompt=True, tag="abbr"),
     _e("RAG", ("拉格", "瑞格", "雷格"), TIER_GUARD,
        ("检索", "召回", "知识库", "增强", "向量"), "abbr"),
@@ -110,7 +119,8 @@ DEFAULT_ENTRIES: tuple = (
     _e("System Prompt", (r"system[\s_\-]*prompt",), tag="ai"),
     # 裸 coiling：coding 被听成 coiling，只在技术枚举语境里改
     _e("Coding", (r"coiling",), TIER_GUARD,
-       ("编程", "代码", "开发", "前端", "仿真", "prompt", "rag", "mcp"), "ai"),
+       ("编程", "代码", "开发", "前端", "仿真", "prompt", "rag", "mcp"), "ai",
+       hotword=False),
     # 裸 holding：上一段结尾常是 web/vibe，被断句切开（web / holding）
     _e("Vibe Coding", (r"holding",), TIER_GUARD, ("web", "vibe"), "ai"),
     # 连写的 webcoding：ASR 把 vibe 听成 web 又不给空格，键里没有分隔符可拆
@@ -127,7 +137,6 @@ DEFAULT_ENTRIES: tuple = (
     _e("PaaS", ("帕斯",), TIER_GUARD, ("平台", "层", "云", "服务"), "abbr"),
     _e("SaaS", (r"saas",), tag="abbr"),
     _e("IaaS", (r"iaas",), tag="abbr"),
-    _e("Ad load", (r"ad[\s_\-]*load",), tag="abbr"),
 
     # 常见缩写（小写化即视为误识，独立 token 才命中）
     _e("API", (r"api",), prompt=True, tag="abbr"),
@@ -142,7 +151,6 @@ DEFAULT_ENTRIES: tuple = (
     _e("NPU", (r"npu",), tag="abbr"),
     _e("LLM", (r"llm",), prompt=True, tag="abbr"),
     _e("MCP", (r"mcp",), prompt=True, tag="abbr"),
-    _e("A2A", (r"a2a",), tag="abbr"),
     _e("PRD", (r"prd",), prompt=True, tag="abbr"),
     _e("MRD", (r"mrd",), tag="abbr"),
     _e("MVP", (r"mvp",), tag="abbr"),
@@ -172,7 +180,8 @@ DEFAULT_ENTRIES: tuple = (
     _e("Hugging Face", (r"hugging[\s_\-]*face",), tag="brand"),
     _e("PyTorch", (r"py[\s_\-]*torch", r"pytorch"), tag="brand"),
     _e("TensorFlow", (r"tensor[\s_\-]*flow", r"tensorflow"), tag="brand"),
-    _e("Whisper", (r"whisper",), TIER_GUARD, ("模型", "转写", "识别", "语音"), "brand"),
+    _e("Whisper", (r"whisper",), TIER_GUARD, ("模型", "转写", "识别", "语音"), "brand",
+       hotword=False),
 )
 
 
@@ -583,14 +592,17 @@ def _prompt_rank(entry: GlossaryEntry) -> tuple:
     )
 
 
-def prompt_budget(entries: Optional[Iterable[GlossaryEntry]] = None,
-                  limit: int = 18, max_chars: int = 200) -> dict:
-    """算提示词名额，返回 words/chars/used/total/dropped。
+def _budget(entries: Optional[Iterable[GlossaryEntry]] = None, flag: str = "prompt",
+            limit: int = 18, max_chars: int = 200) -> dict:
+    """按标记算名额，返回 words/chars/used/total/dropped。
 
     名额按价值排序填（见 _prompt_rank）：先塞误识代价最高的词，塞不下的记进
-    dropped_entries，供热词通道与命中重转按需取用。
+    dropped_entries。flag 决定筛哪条通道：prompt 是 whisper 的前文提示词
+    （224 token 窗口），hotword 是 qwen3 的上下文偏置（system turn，容量大）。
+    两条通道各算各的预算，互不争夺。
     """
-    src = [e for e in (entries if entries is not None else DEFAULT_ENTRIES) if e.prompt]
+    src = [e for e in (entries if entries is not None else DEFAULT_ENTRIES)
+           if getattr(e, flag, False)]
     seen_keys: set = set()
     uniq: list = []
     for entry in src:
@@ -622,6 +634,12 @@ def prompt_budget(entries: Optional[Iterable[GlossaryEntry]] = None,
     }
 
 
+def prompt_budget(entries: Optional[Iterable[GlossaryEntry]] = None,
+                  limit: int = 18, max_chars: int = 200) -> dict:
+    """whisper 提示词名额：224 token 前文窗口，默认 18 个 / 200 字符。"""
+    return _budget(entries, "prompt", limit, max_chars)
+
+
 def prompt_terms(entries: Optional[Iterable[GlossaryEntry]] = None,
                  limit: int = 18, max_chars: int = 200) -> str:
     """把词表里的核心术语拼成给 ASR 的提示词，让引擎优先输出英文原形。"""
@@ -637,11 +655,20 @@ HOTWORD_LIMIT = 120
 HOTWORD_MAX_CHARS = 1500
 
 
+def hotword_budget(entries=None, limit: int = HOTWORD_LIMIT,
+                   max_chars: int = HOTWORD_MAX_CHARS) -> dict:
+    """qwen3 的热词名额，筛的是 hotword 标记而不是 prompt 标记。
+
+    传进来的 max_chars 是热词串本身的长度。_budget 会先扣掉中文引语的长度，
+    这里补回去，让热词串能真正用满预算。
+    """
+    return _budget(entries, "hotword", limit, max_chars + len(PROMPT_HEAD))
+
+
 def _hotword_words(entries=None, limit: int = HOTWORD_LIMIT,
                    max_chars: int = HOTWORD_MAX_CHARS) -> list:
     """热词通道实际送进后端的词序（注入与泄漏检测必须用同一个顺序）。"""
-    words = prompt_budget(entries, limit=limit,
-                          max_chars=max_chars + len(PROMPT_HEAD))["words"]
+    words = hotword_budget(entries, limit=limit, max_chars=max_chars)["words"]
     out: list[str] = []
     used = 0
     for word in words:
