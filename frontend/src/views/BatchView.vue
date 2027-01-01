@@ -672,7 +672,7 @@ onBeforeUnmount(() => {
             :text="t('还没有任务')"
             :hint="t('左侧添加文件、创建批次后开始')"
           />
-          <div v-else class="overflow-x-auto">
+          <div v-else class="max-h-[440px] overflow-auto">
             <!-- 列宽在 colgroup 里锁死。table-fixed 下若靠 th 的 w-* 分配，
                  运行态文案一变长（转写中、复用缓存、两位以上时长）就会把相邻列挤过去，
                  表现为正在转写那一行与其它行对不齐、文字压到隔壁列。 -->
@@ -688,8 +688,8 @@ onBeforeUnmount(() => {
                 <col style="width: 9%">
                 <col style="width: 22%">
               </colgroup>
-              <thead class="text-left text-ink-3">
-                <tr>
+              <thead class="sticky top-0 z-10 bg-surface text-left text-ink-3">
+                <tr class="border-b border-line">
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">#</th>
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('文件名') }}</th>
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('类型') }}</th>

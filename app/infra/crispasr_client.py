@@ -858,6 +858,80 @@ def _trim_long_repeat(segments: list[dict], min_dup: int = 15) -> int:
     return total
 
 
+# ── 引擎幻觉剔除 ─────────────────────────────────────────
+# 中文素材上模型偶尔会凭空补出整句英文（Good. Then, through the large model,
+# based on your RAG. / That's good.），来源是训练语料里的字幕句。这些段没有
+# 汉字、成句、夹在中文段之间，是纯噪声；真实英文专名（RAG、ChatGPT、
+# Transformer）只有一两个词、不带英文虚词，不能跟着一起删。
+_EN_FUNC_WORDS = frozenset("""
+a an the of to and or is are was were be been being we you your yours i it its
+that this these those with for on in at by as from then there here what which
+who how why not but so if do does did done have has had will would can could
+should may might must just very too also well okay ok
+""".split())
+_SENT_END = set(".!?。！？…")
+_EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\u2019\-]*")
+
+
+def _drop_foreign_hallucinations(segments: list[dict],
+                                 min_cjk_ratio: float = 0.6,
+                                 min_words: int = 3,
+                                 min_func: int = 2) -> int:
+    """剔除中文素材里被引擎凭空补出的整句英文段，返回删掉的段数。
+
+    三个条件同时满足才动手，宁可漏删也不误删真实英文：
+    1. 全文汉字占非空白字符 >= min_cjk_ratio，纯英文素材一律不动
+    2. 连续若干段都不含汉字，且英文单词数 >= min_words
+    3. 这段英文里虚词（the / your / that / we / is …）出现 >= min_func 次
+       真实术语不带虚词，只有成句英文才带，这一条把 RAG 这类词保下来
+    """
+    if not segments:
+        return 0
+    joined = "".join(x.get("text") or "" for x in segments)
+    total = len(re.sub(r"\s+", "", joined))
+    cjk = len(_CJK_RE.findall(joined))
+    if not total or cjk / float(total) < min_cjk_ratio:
+        return 0
+
+    drop = set()
+    i = 0
+    n = len(segments)
+    while i < n:
+        text = segments[i].get("text") or ""
+        if _CJK_RE.search(text) or not _EN_WORD_RE.search(text):
+            i += 1
+            continue
+        # 一句话常被对齐器切成好几段，往前吃连续的纯英文段一起判
+        j = i
+        while j < n:
+            t = segments[j].get("text") or ""
+            if _CJK_RE.search(t) or not _EN_WORD_RE.search(t):
+                break
+            j += 1
+        # 句子被中文段截断时（前有空格开头、末段不带句末标点），删掉会留半截词，
+        # 宁可留着让正文读，也不制造「产品经理有不同的 / 然后 t to be a most」这种断口
+        head_raw = segments[i].get("text") or ""
+        tail_raw = (segments[j - 1].get("text") or "").strip()
+        if head_raw[:1].isspace() or not tail_raw or tail_raw[-1] not in _SENT_END:
+            i = j
+            continue
+        merged = " ".join((segments[k].get("text") or "").strip()
+                          for k in range(i, j))
+        words = _EN_WORD_RE.findall(merged)
+        func = [w for w in words if w.lower() in _EN_FUNC_WORDS]
+        if len(words) >= min_words and len(func) >= min_func:
+            _log.info("剔除引擎幻觉英文段：%.1f-%.1f 秒，%d 段，%r",
+                      segments[i].get("start") or 0.0,
+                      segments[j - 1].get("end") or 0.0,
+                      j - i, merged[:120])
+            drop.update(range(i, j))
+        i = j
+
+    if drop:
+        segments[:] = [x for k, x in enumerate(segments) if k not in drop]
+    return len(drop)
+
+
 def _chunk_text(text: str, max_chars: int = 18) -> list[str]:
     """按标点优先把长文本切成不超过 max_chars 左右的行。"""
     breaks = _HARD_BREAK | _SOFT_BREAK
@@ -1445,6 +1519,7 @@ class CrispAsrClient:
         _trim_all_repeats(segments)
         _trim_long_repeat(segments)
         segments = [s for s in segments if (s.get("text") or "").strip()]
+        _drop_foreign_hallucinations(segments)
         _split_long_segments(segments)
         text = "".join(s["text"] for s in segments)
         _log.info("转写完成：%d 片 / %d 进程%s | 对齐失败 %d，二分救回 %d"

@@ -314,6 +314,13 @@ html[lang='en'] body {
   letter-spacing: 0;
 }
 
+/* 简体中文的栏宽必须写死。aside 只有 shrink-0 没有宽度时按 max-content 排版，
+   底部引擎名一长（两个模型名并列）就把整栏顶宽，导航跟着变宽。
+   模型名一律 truncate，完整内容靠 title 悬停看。 */
+.ws-sidebar {
+  width: 220px;
+}
+
 html[lang='en'] .ws-sidebar {
   width: 248px;
 }
