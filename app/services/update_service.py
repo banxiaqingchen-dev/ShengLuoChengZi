@@ -108,6 +108,45 @@ def is_newer(latest: str, current: str) -> bool:
     return a > b
 
 
+def _asset_size(asset: dict) -> int:
+    try:
+        return int(asset.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pick_assets(assets: list) -> list:
+    """挑出本次要下载的附件。
+
+    分包发布是「引导 exe + 同名 -1.bin」，Inno 按文件名配对，缺 bin 装不起来；
+    早期单文件 Release 只有 exe，没有 bin，退回只下 exe。
+    """
+    def _nm(a: dict) -> str:
+        return str(a.get("name") or "")
+
+    exes = [a for a in assets
+            if _nm(a).lower().endswith(".exe") and "-single" not in _nm(a).lower()]
+    if not exes:
+        exes = [a for a in assets if _nm(a).lower().endswith(".exe")]
+    if not exes:
+        return []
+    main = min(exes, key=_asset_size)  # 分包引导 exe 是所有 exe 里最小的
+    want = (_nm(main)[:-4] + "-1.bin").lower()
+    return [main] + [a for a in assets if _nm(a).lower() == want][:1]
+
+
+def _parts_of(info: dict) -> list:
+    """把 check 结果取成 [{name,size,url}]。老缓存里只有单文件字段时补一条。"""
+    parts = info.get("parts")
+    if isinstance(parts, list) and parts:
+        return [p for p in parts if p.get("name") and p.get("url")]
+    name = str(info.get("asset_name") or "")
+    url = str(info.get("download_url") or "")
+    if name and url:
+        return [{"name": name, "size": int(info.get("asset_size") or 0), "url": url}]
+    return []
+
+
 class UpdateService:
     """更新检查、安装包下载与调起安装。进程内单例。"""
 
@@ -307,13 +346,18 @@ class UpdateService:
         tag = str(payload.get("tag_name") or payload.get("name") or "").strip()
         latest = tag.lstrip("vV") or tag
         notes = str(payload.get("body") or "")
-        assets = [a for a in (payload.get("assets") or [])
-                  if str(a.get("name") or "").lower().endswith(".exe")]
-        asset = max(assets, key=lambda a: int(a.get("size") or 0)) if assets else None
-        if asset is None:
+        assets = list(payload.get("assets") or [])
+        picked = _pick_assets(assets)
+        if not picked:
             base["error"] = t("Release {p1} 里没有可用的安装包", p1=tag or latest)
             base["latest"] = latest
             return base
+
+        parts = [{"name": str(a.get("name") or ""),
+                  "size": _asset_size(a),
+                  "url": str(a.get("browser_download_url") or "")}
+                 for a in picked]
+        total_size = sum(int(p["size"] or 0) for p in parts)
 
         newer = is_newer(latest, __version__)
         skipped = self.skipped_version()
@@ -324,9 +368,10 @@ class UpdateService:
             "suppressed": bool(newer and latest == skipped),
             "notes": notes,
             "html_url": str(payload.get("html_url") or ""),
-            "asset_name": str(asset.get("name") or ""),
-            "asset_size": int(asset.get("size") or 0),
-            "download_url": str(asset.get("browser_download_url") or ""),
+            "asset_name": parts[0]["name"],
+            "asset_size": total_size,
+            "download_url": parts[0]["url"],
+            "parts": parts,
             "published_at": str(payload.get("published_at") or ""),
             "error": "",
         })
@@ -354,18 +399,26 @@ class UpdateService:
         if not info.get("has_update"):
             return {"ok": False, "status": "failed",
                     "error": t("当前已是最新版本")}
-        target = self._target_dir() / info["asset_name"]
-        if target.is_file() and info.get("asset_size") and \
-                target.stat().st_size == int(info["asset_size"]):
+        parts = _parts_of(info)
+        if not parts:
+            return {"ok": False, "status": "failed",
+                    "error": info.get("error") or t("没有可下载的更新")}
+        target_dir = self._target_dir()
+        if all(self._part_ready(target_dir, p) for p in parts):
+            target = target_dir / parts[0]["name"]
+            done_bytes = sum(int(p.get("size") or 0) for p in parts) or \
+                target.stat().st_size
             with self._lock:
-                self._dl.update(status="done", received=target.stat().st_size,
-                                total=target.stat().st_size, error="",
+                self._dl.update(status="done", received=done_bytes,
+                                total=done_bytes, error="",
                                 path=str(target), version=info.get("latest", ""))
             return {"ok": True, "status": "done", **self.progress()}
 
+        total_all = int(info.get("asset_size") or 0) or \
+            sum(int(p.get("size") or 0) for p in parts)
         with self._lock:
             self._dl.update(status="running", received=0,
-                            total=int(info.get("asset_size") or 0), error="",
+                            total=total_all, error="",
                             path="", version=info.get("latest", ""))
             thread = threading.Thread(target=self._download_worker, args=(dict(info),),
                                       daemon=True, name="app-update-download")
@@ -373,52 +426,79 @@ class UpdateService:
         thread.start()
         return {"ok": True, "status": "running", **self.progress()}
 
+    @staticmethod
+    def _part_ready(target_dir: Path, part: dict) -> bool:
+        """这个附件是不是已经完整躺在下载目录里。"""
+        path = target_dir / str(part.get("name") or "")
+        want = int(part.get("size") or 0)
+        if not path.is_file():
+            return False
+        size = path.stat().st_size
+        return bool(size) and (not want or size == want)
+
     def _download_worker(self, info: dict) -> None:
-        name = str(info.get("asset_name") or "Shengluo_Setup.exe")
+        """按顺序把引导 exe 与 -1.bin 下到同一目录。Inno 靠文件名配对，两个都得在。"""
+        parts = _parts_of(info)
         target_dir = self._target_dir()
-        part = target_dir / (name + ".part")
-        dest = target_dir / name
+        total_all = int(info.get("asset_size") or 0) or \
+            sum(int(p.get("size") or 0) for p in parts)
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            with requests.get(info["download_url"], stream=True,
+            with self._lock:
+                self._dl["total"] = total_all
+            done = 0
+            for part in parts:
+                done = self._fetch_part(part, target_dir, done, total_all)
+            main = target_dir / str(parts[0]["name"])
+            with self._lock:
+                self._dl.update(status="done", received=done,
+                                total=total_all or done, error="",
+                                path=str(main), version=info.get("latest", ""))
+            _log.info("安装包已下载：%s（%d 个文件，共 %d B）", main, len(parts), done)
+        except Exception as e:  # noqa: BLE001 下载失败只在界面提示
+            _log.warning("下载安装包失败：%s", e)
+            with self._lock:
+                self._dl.update(status="failed", error=t("下载失败：{p1}", p1=e))
+
+    def _fetch_part(self, part: dict, target_dir: Path, base_bytes: int,
+                    total_all: int) -> int:
+        """下一个附件，返回累计已收字节。单文件下完才换名，中途失败不留半成品。"""
+        name = str(part.get("name") or "")
+        tmp = target_dir / (name + ".part")
+        dest = target_dir / name
+        try:
+            with requests.get(str(part.get("url") or ""), stream=True,
                               headers={"User-Agent": f"Shengluo/{__version__}"},
                               timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
                               proxies=self._proxies(), verify=self._verify(),
                               allow_redirects=True) as resp:
                 resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length")
-                            or info.get("asset_size") or 0)
-                with self._lock:
-                    self._dl["total"] = total
                 got = 0
-                with part.open("wb") as fh:
+                with tmp.open("wb") as fh:
                     for chunk in resp.iter_content(_CHUNK):
                         if not chunk:
                             continue
                         fh.write(chunk)
                         got += len(chunk)
                         with self._lock:
-                            self._dl["received"] = got
-            expect = int(info.get("asset_size") or 0)
-            actual = part.stat().st_size
+                            self._dl["received"] = base_bytes + got
+                            if total_all:
+                                self._dl["total"] = total_all
+            expect = int(part.get("size") or 0)
+            actual = tmp.stat().st_size
             if expect and actual != expect:
                 raise RuntimeError(t("安装包大小不符：期望 {p1} B，实际 {p2} B",
                                      p1=expect, p2=actual))
             if dest.exists():
                 dest.unlink()
-            part.replace(dest)
-            with self._lock:
-                self._dl.update(status="done", received=actual,
-                                total=actual or got, error="", path=str(dest))
-            _log.info("安装包已下载：%s（%d B）", dest, actual)
-        except Exception as e:  # noqa: BLE001 下载失败只在界面提示
-            _log.warning("下载安装包失败：%s", e)
-            with self._lock:
-                self._dl.update(status="failed", error=t("下载失败：{p1}", p1=e))
+            tmp.replace(dest)
+            return base_bytes + actual
+        except Exception:
             try:
-                part.unlink(missing_ok=True)
+                tmp.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001 清临时文件失败无所谓
                 pass
+            raise
 
     # ── 安装 ────────────────────────────────────────────
     def install(self) -> dict:
