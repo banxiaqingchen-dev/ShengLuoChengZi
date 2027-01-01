@@ -388,7 +388,7 @@ const currentLine = computed(() => {
   if (!cur) return ''
   const it = store.items.find((x) => x.idx === cur.idx)
   const pct = Math.round(Math.min(100, Math.max(0, cur.percent)))
-  const head = [`#${cur.idx}`, it?.name || '', `${t('转写中')} ${pct}%`].filter(Boolean).join(' · ')
+  const head = [`#${cur.no ?? cur.idx}`, it?.name || '', `${t('转写中')} ${pct}%`].filter(Boolean).join(' · ')
   const detail = (cur.detail || '').trim()
   return detail && detail !== t('转写中') ? `${head}（${detail}）` : head
 })
@@ -702,7 +702,7 @@ onBeforeUnmount(() => {
               </thead>
               <tbody>
                 <tr v-for="it in sortedItems" :key="it.idx" class="border-t border-line align-middle">
-                  <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-3 tabular-nums">{{ it.order }}</td>
+                  <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-3 tabular-nums">{{ it.no }}</td>
                   <td class="min-w-0 py-1.5 pl-2 pr-2">
                     <span class="block truncate text-ink-1" :title="it.source_path">{{ it.name }}</span>
                     <span v-if="itemError(it)" class="block truncate text-warning" :title="itemError(it)">{{ itemError(it) }}</span>

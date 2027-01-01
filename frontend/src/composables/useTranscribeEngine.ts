@@ -69,7 +69,9 @@ export function useTranscribeEngine() {
    * 会出现「模型已卸载、按钮还写着停止服务」这种停不下来的状态。
    */
   const qwenServing = computed(
-    () => qwenActive.value && (app.engines?.crispasr?.loaded_models?.length ?? 0) > 0,
+    () => qwenActive.value
+      && ((app.engines?.crispasr?.loaded_models?.length ?? 0) > 0
+        || Boolean(app.engines?.crispasr?.working)),
   )
   /**
    * whisper 是否在服役：进程在跑，且当前默认引擎就是 whisper。

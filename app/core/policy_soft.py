@@ -22,7 +22,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-__all__ = ["DropRecord", "soft_chat_with_drop", "MAX_ROUNDS"]
+__all__ = ["DropRecord", "soft_chat_with_drop", "soft_chat_tolerant",
+           "MAX_ROUNDS"]
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ MAX_ROUNDS = 3
 # 各轮在剩余候选里砍掉的比例。轮 1 无精准依据时只砍 40%，
 # 是因为没有依据时宁可少删一点，避免第一刀就把正经素材全砍光。
 _ROUND_RATIO = {1: 0.40, 2: 0.50, 3: 0.60}
+
+# 二分定位的探测请求上限。探测只留 1 个输出 token，代价是输入，十几轮可以接受；
+# 超过上限说明触发行不止一条或组合触发，退回按批剔除。
+_LOCATE_MAX_CALLS = 16
 
 # 分隔符两侧的标记，出现即不是素材行
 _SEP_OPEN = "素材数据开始"
@@ -241,9 +246,91 @@ def _drop_batch(messages: Sequence[dict], targets: Sequence[tuple[int, int, str,
     return fresh, records
 
 
+def _keep_only(messages: Sequence[dict], keep: set[int]) -> list[dict]:
+    """只留下 keep 里的素材行，用于探测某个子集是否触发拦截。"""
+    idx = _user_index(messages)
+    if idx is None:
+        return list(messages)
+    lines = str(messages[idx].get("content") or "").split("\n")
+    kept = [line for i, line in enumerate(lines) if i in keep]
+    fresh = copy.deepcopy(list(messages))
+    fresh[idx] = dict(fresh[idx])
+    fresh[idx]["content"] = "\n".join(kept)
+    return fresh
+
+
+def _probe_blocked(probe: Callable[[list[dict]], str], messages: Sequence[dict],
+                   subset: Sequence[tuple[int, int, str, list[str]]]) -> Optional[bool]:
+    """只把 subset 里的素材行发一次，判断是否被内容策略拦截。
+
+    返回 True=被拦、False=通过、None=探测本身出错（网络/鉴权等），调用方放弃定位。
+    """
+    if not subset:
+        return None
+    msgs = _keep_only(messages, {c[1] for c in subset})
+    try:
+        probe(msgs)
+        return False
+    except Exception as exc:  # noqa: BLE001 - 只认内容策略，其余一律放弃定位
+        if getattr(exc, "kind", "") == "content_policy":
+            return True
+        return None
+
+
+def _locate_blocker(probe: Optional[Callable[[list[dict]], str]], messages: Sequence[dict],
+                    ranked: list[tuple[int, int, str, list[str]]], label: str
+                    ) -> Optional[list[tuple[int, int, str, list[str]]]]:
+    """二分定位触发拦截的那一行素材。
+
+    上游只回 content_policy_violation，不说是哪一行；本地嫌疑词表又只覆盖常见词，
+    碰上表外的说法（例如「墙内」这类口语）整片就报错。这里用极短的探测请求
+    （输出只留 1 个 token）把候选行对半切开逐层试，几轮到十几轮缩到一行，
+    代价是输入 token，不会因为探测本身写出一堆废文本。
+
+    定位不到（两侧单独都不触发、探测出错、候选太少）返回 None，交给按批剔除兜底。
+    """
+    if not probe:
+        return None
+    ordered = sorted(ranked, key=lambda item: item[1])
+    if len(ordered) < 4:
+        return None
+    if _probe_blocked(probe, messages, ordered) is not True:
+        return None
+    calls = 0
+    cur = ordered
+    while len(cur) > 1:
+        if calls >= _LOCATE_MAX_CALLS:
+            log.warning("内容策略拦截（%s）二分定位到 %d 行仍不够窄，改用按批剔除",
+                        label, len(cur))
+            return None
+        mid = len(cur) // 2
+        left, right = cur[:mid], cur[mid:]
+        hit_left = _probe_blocked(probe, messages, left)
+        calls += 1
+        if hit_left is None:
+            return None
+        if hit_left:
+            cur = left
+            continue
+        hit_right = _probe_blocked(probe, messages, right)
+        calls += 1
+        if hit_right is None:
+            return None
+        if hit_right:
+            cur = right
+            continue
+        # 左右单独都不触发：多行组合触发或探测被截断，再切没意义，交给按批剔除。
+        return None
+    log.warning("内容策略拦截（%s）二分定位命中第 %d 行，探测 %d 次：%s",
+                label, cur[0][1] + 1, calls, cur[0][2][:80])
+    return cur
+
+
 def soft_chat_with_drop(send: Callable[[list[dict]], str], messages: Sequence[dict],
                         *, suspects: Sequence[str] = (), tag: str = "",
-                        max_rounds: int = MAX_ROUNDS) -> tuple[str, list[DropRecord]]:
+                        max_rounds: int = MAX_ROUNDS,
+                        probe: Optional[Callable[[list[dict]], str]] = None
+                        ) -> tuple[str, list[DropRecord]]:
     """发请求；被内容策略拦截就一次性剔除一整批可疑行后重发。
 
     返回 `(模型输出, 剔除记录)`。剔除记录为空表示一次通过。轮次用完仍被拦时抛出
@@ -270,7 +357,19 @@ def soft_chat_with_drop(send: Callable[[list[dict]], str], messages: Sequence[di
                 log.warning("内容策略拦截（%s）提示词里已无可剔除的素材行", label)
                 break
             upstream = _extract_upstream_words(getattr(exc, "detail", ""))
-            batch, source = _pick_batch(ranked, suspects, round_no + 1, upstream)
+            batch: list[tuple[int, int, str, list[str]]] = []
+            source = ""
+            # 首轮又没有任何精准依据时，先二分定位到具体某一行，只删那一行。
+            # 表外触发词（「墙内」这类）本地嫌疑词表命中不了，靠这一步才不会整片报废。
+            # 任意轮都可以二分，前一轮剔完可能露出新的触发行；只在没有上游点名、
+            # 本地词表也没命中时才用，避免多花探测请求。
+            if (round_no < 2 and not upstream
+                    and not any(item[3] for item in ranked)):
+                located = _locate_blocker(probe, current, ranked, label)
+                if located:
+                    batch, source = located, "二分定位命中"
+            if not batch:
+                batch, source = _pick_batch(ranked, suspects, round_no + 1, upstream)
             if not batch:
                 log.warning("内容策略拦截（%s）素材行只剩 1 行，再删就无内容可写", label)
                 break
@@ -288,3 +387,71 @@ def soft_chat_with_drop(send: Callable[[list[dict]], str], messages: Sequence[di
         setattr(last_exc, "drops", drops)
         raise last_exc
     raise RuntimeError("soft_chat_with_drop 未发起任何请求")
+
+def _trim_halves(ranked: Sequence[tuple], floor: int = 1) -> list[tuple]:
+    """按正文位置砍掉后半，至少留 floor 行。
+
+    走到这一步说明按批剔除已经挑不出「更可疑」的行：样本稀、触发词也不在表里。
+    此时按位置均匀丢弃，比整单失败划算；保留前半是因为开头的概述段往往承载最多信息。
+    """
+    n = len(ranked)
+    keep = max(floor, n // 2)
+    if keep >= n:
+        return []
+    return list(ranked[keep:])
+
+
+def soft_chat_tolerant(send: Callable[[list[dict]], str], messages: Sequence[dict],
+                       *, suspects: Sequence[str] = (), tag: str = "",
+                       max_rounds: int = MAX_ROUNDS,
+                       probe: Optional[Callable[[list[dict]], str]] = None,
+                       floor: int = 1
+                       ) -> tuple[str, list[DropRecord], bool]:
+    """尽量把素材剔到能过，剔不动返回 `(空串, 剔除记录, False)`，不抛异常。
+
+    与 soft_chat_with_drop 只差收尾：那边轮次用完就抛，调用方整单失败；这里是
+    「能写多少写多少」：轮次用完后继续按位置砍半，砍到 floor 行仍被拦才罢手。
+    生成笔记、面试素材这类多片任务用它，单片被拦不该让整篇归零。
+    """
+    label = tag or "未标注"
+    drops: list[DropRecord] = []
+    current: list[dict] = copy.deepcopy(list(messages))
+    total = max_rounds + 6          # 软轮次上限，防极端素材无限重试
+
+    for round_no in range(total):
+        try:
+            return send(current), drops, True
+        except Exception as exc:  # noqa: BLE001 - 只接管内容策略，其余原样抛
+            if getattr(exc, "kind", "") != "content_policy":
+                raise
+            _, _, ranked = _candidates(current, suspects)
+            if len(ranked) <= floor:
+                log.warning("内容策略拦截（%s）素材只剩 %d 行，再剔就没内容可写",
+                            label, len(ranked))
+                break
+            upstream = _extract_upstream_words(getattr(exc, "detail", ""))
+            batch: list[tuple[int, int, str, list[str]]] = []
+            source = ""
+            if round_no < 2 and not upstream and not any(item[3] for item in ranked):
+                located = _locate_blocker(probe, current, ranked, label)
+                if located:
+                    batch, source = located, "二分定位命中"
+            if not batch:
+                batch, source = _pick_batch(ranked, suspects, round_no + 1, upstream)
+            if not batch:
+                batch, source = _trim_halves(ranked, floor), "位置砍半"
+            if not batch:
+                log.warning("内容策略拦截（%s）已无可剔除行", label)
+                break
+            current, records = _drop_batch(current, batch, round_no=round_no + 1,
+                                           source=source)
+            if not records:
+                break
+            drops.extend(records)
+            log.warning("内容策略拦截（%s）第 %d 轮剔除 %d 行（%s）：%s",
+                        label, round_no + 1, len(records), source,
+                        " | ".join(r.preview for r in records[:3]))
+
+    log.warning("内容策略拦截（%s）已剔除 %d 行仍无法生成，按跳过处理", label, len(drops))
+    return "", drops, False
+

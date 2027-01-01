@@ -97,6 +97,10 @@ async def engine_unload() -> dict:
     """
     from app.infra.crispasr_client import crispasr_client
 
+    if deps.engine().is_busy():
+        raise HTTPException(status_code=409,
+                            detail=t("转写进行中，无法停止服务。请先取消当前任务。"))
+
     def _unload() -> list[str]:
         cr = crispasr_client()
         loaded = cr.loaded_models()
@@ -119,6 +123,11 @@ async def engine_preload(inp: schemas.EngineModelIn) -> dict:
 
     if not inp.model:
         raise HTTPException(status_code=400, detail=t("缺少模型文件名"))
+    # 转写进行中再加载一份模型，会在父进程里多占一份权重（1.7B 约 1.2GB），
+    # 且与 worker 子进程手里的那份互不相干，纯属浪费。直接拒掉。
+    if deps.engine().is_busy():
+        raise HTTPException(status_code=409,
+                            detail=t("转写进行中，不能再加载模型。请等当前任务结束或先取消。"))
     cr = crispasr_client()
     if not cr.available():
         raise HTTPException(status_code=400, detail=t("未安装 crispasr 库，无法预加载模型"))
@@ -188,11 +197,20 @@ async def engines_status() -> dict:
     # 有任务在跑时 engine_service 会拒绝动进程，前端必须知道这件事：
     # 否则「选了 small、加载计时一直涨」看着像卡死，其实是被挡下来了。
     engine = deps.engine()
+    busy = engine.is_busy()
+
+    # 「在跑」与「已加载」是两件事。进程池模式下模型装在 worker 子进程里，主进程
+    # 的 loaded_models 为空；池关掉后主进程补跑失败的片、对齐失败块的补齐也还在
+    # 占着引擎，同样可能没有登记。只按 loaded_models 判会让界面显示「服务未启动」
+    # 并放出「启动服务」按钮，误点就在父进程里再加载一份 1.7B 模型。
+    # 所以单独给一个 working：当前引擎正在干活，模型算装载中。
+    cr_working = bool(busy) and active_engine == "crispasr"
 
     return {
         "default_model": default_model,
         "active_engine": active_engine,
-        "busy": engine.is_busy(),
+        "busy": busy,
+        "working": cr_working,
         "blocked_sync": engine.blocked_sync(),
         "whisper": {
             "label": "whisper.cpp",
@@ -213,7 +231,10 @@ async def engines_status() -> dict:
             "exe": f"python 库 v{cr.version()}" if cr_ok else "未安装",
             "installed": cr_ok,
             # 进程内库没有端口概念，用「模型是否已加载进内存」表达在跑
-            "running": bool(cr.loaded_models()) if cr_ok else False,
+            "running": (bool(cr.loaded_models()) or cr_working) if cr_ok else False,
+            # working：引擎正在跑（含池子进程、主进程补跑、对齐补齐），
+            # loaded_models 可能为空，界面据此判断「不能用启动服务」
+            "working": cr_working,
             "active": active_engine == "crispasr",
             "default_model": c_default,
             "loaded_models": cr.loaded_models() if cr_ok else [],

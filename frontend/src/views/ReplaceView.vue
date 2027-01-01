@@ -1125,6 +1125,12 @@ watch(
   { immediate: true },
 )
 
+// 候选清单是精校顺带产出的：精校一落盘就重读一次，
+// 否则页面停在「该任务还没有精校稿」，只能切任务或刷新才看得到候选。
+watch(polishStatus, (v) => {
+  if (v === 'done' && jobId.value) void loadLatinFix(false)
+})
+
 function polishResetDelArm() {
   if (polishDelTimer !== undefined) {
     window.clearTimeout(polishDelTimer)
@@ -2461,7 +2467,7 @@ onUnmounted(() => ivStopPoll())
                 <WsButton
                   size="sm"
                   :loading="lfLoading"
-                  :disabled="!jobId || !lfPlan?.ready"
+                  :disabled="!jobId || lfLoading"
                   :title="t('按精校产物重扫一遍候选；精校未完成时不可重扫')"
                   @click="loadLatinFix(true)"
                 >

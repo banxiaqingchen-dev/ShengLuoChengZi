@@ -1032,7 +1032,9 @@ export interface BatchRejected {
 
 export interface BatchItem {
   idx: number
-  /** 排队序号，重试后取新号排到队尾 */
+  /** 固定显示序号，创建时定下、之后不再变 */
+  no: number
+  /** 调度顺序，重试或取消后继续会取新号排到队尾 */
   order: number
   name: string
   source_path: string
@@ -1062,6 +1064,8 @@ export interface BatchCounts {
 /** 当前正在跑的项，进度字段透传任务快照；没有在跑时为 null */
 export interface BatchCurrent {
   idx: number
+  /** 固定显示序号，与列表左列一致 */
+  no: number
   status: string
   percent: number
   detail: string

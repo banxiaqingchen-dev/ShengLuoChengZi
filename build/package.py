@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -105,6 +106,100 @@ ALLOWED_MODEL_FILES = set(BUILTIN_MODELS)
 
 # bin 目录里只允许这些文件（排除 bench/test-vad/whisper-cli 等开发工具）
 ALLOWED_BIN_FILES = set(ENGINE_FILES) | set(VCRUNTIME_FILES)
+
+
+def _md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest().upper()
+
+
+# 逐文件比对的目录：开发侧（ROOT.parent）与打包源（ROOT）必须一致
+SYNC_DIRS = ["app", "frontend/dist"]
+
+# 这两份 iss 的基准目录不同，OutDir / SourceDir 行天然不一样，比对时跳过
+ISS_SKIP_PREFIX = ("OutDir", "SourceDir")
+
+# 解释器缓存与构建中间产物不进比对：同一份源码被不同版本解释器跑过，pyc 内容
+# 必然不同，比了只会淹掉真正的源码差异。
+SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"}
+SKIP_SUFFIXES = (".pyc", ".pyo", ".map")
+
+
+def _walk(base: Path, rel: str) -> dict:
+    root = base / rel
+    if not root.exists():
+        return {}
+    if root.is_file():
+        return {rel: root}
+    out = {}
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        if SKIP_DIR_NAMES & set(p.parts):
+            continue
+        if p.suffix.lower() in SKIP_SUFFIXES:
+            continue
+        key = str(p.relative_to(base)).replace("\\", "/")
+        out[key] = p
+    return out
+
+
+def sync_check() -> bool:
+    """开发侧与打包源逐文件哈希比对。
+
+    出过事：app/ 漏同步就打包，包里跑的是旧后端，界面症状诡异到要从二进制里
+    检索函数名才能确认。原来的 --check 只验证必需文件在不在，不比内容，这份
+    检查补上「内容是否一致」。
+    """
+    dev = ROOT.parent
+    ok = True
+    print("\n=== 开发侧 / 打包源 哈希比对 ===")
+    for rel in SYNC_DIRS:
+        dev_files = _walk(dev, rel)
+        pack_files = _walk(ROOT, rel)
+        if not dev_files and not pack_files:
+            print("  [跳过] %s（两侧都没有）" % rel)
+            continue
+        only_dev = sorted(set(dev_files) - set(pack_files))
+        only_pack = sorted(set(pack_files) - set(dev_files))
+        diffs = [k for k in sorted(set(dev_files) & set(pack_files))
+                 if _md5(dev_files[k]) != _md5(pack_files[k])]
+        tag = "一致" if not (only_dev or only_pack or diffs) else "不一致"
+        print("  [%s] %s：开发侧 %d / 打包源 %d 文件"
+              % (tag, rel, len(dev_files), len(pack_files)))
+        if only_dev:
+            ok = False
+            print("    打包源缺 %d 个：%s" % (len(only_dev), ", ".join(only_dev[:8])))
+        if only_pack:
+            ok = False
+            print("    打包源多 %d 个：%s" % (len(only_pack), ", ".join(only_pack[:8])))
+        if diffs:
+            ok = False
+            print("    内容不同 %d 个：%s" % (len(diffs), ", ".join(diffs[:8])))
+
+    iss_dev = dev / "build" / "installer.iss"
+    iss_pack = ROOT / "build" / "installer.iss"
+    if iss_dev.is_file() and iss_pack.is_file():
+        a = [l for l in iss_dev.read_text(encoding="utf-8-sig").splitlines()
+             if not any(k in l for k in ISS_SKIP_PREFIX)]
+        b = [l for l in iss_pack.read_text(encoding="utf-8-sig").splitlines()
+             if not any(k in l for k in ISS_SKIP_PREFIX)]
+        if a == b:
+            print("  [一致] build/installer.iss（忽略 OutDir/SourceDir 两行差异）")
+        else:
+            ok = False
+            bad = [str(i) for i, (x, y) in enumerate(zip(a, b), 1) if x != y]
+            print("  [不一致] build/installer.iss 有 %d 行不同：%s"
+                  % (len(bad), ", ".join(bad[:8])))
+    else:
+        ok = False
+        print("  [缺失] build/installer.iss 有一侧不存在")
+
+    print("  " + ("同步检查通过" if ok else "同步检查未通过：先同步再打包"))
+    return ok
 
 
 def _has_tk() -> bool:
@@ -255,7 +350,11 @@ def main() -> int:
 
     print_manifest()
     if args.check:
-        return 0
+        return 0 if sync_check() else 2
+
+    if not sync_check():
+        print("\n开发侧与打包源不一致，终止（先同步再打包）")
+        return 2
 
     cmd = [
         sys.executable, "-m", "PyInstaller",

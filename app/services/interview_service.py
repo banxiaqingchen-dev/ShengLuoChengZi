@@ -24,6 +24,7 @@ from typing import Iterable, Optional
 from app.core import interview_locator as IL
 from app.core import interview_prompt as IP
 from app.core import naming as NMG
+from app.core.policy_soft import soft_chat_tolerant
 from app.infra import paths
 from app.infra import prompt_store as PS
 from app.infra.docx_writer import write_docx_text
@@ -567,7 +568,20 @@ class InterviewService:
                 user = user + "\n\n" + IP.build_retry_user(sorted(allowed)[:40], last_err)
                 messages[1]["content"] = user
             try:
-                raw = client.chat(messages, temperature=0.2)
+                # 内容和笔记同一条链路：被内容策略拦住就剔掉命中行重发，
+                # 剔到只剩底线仍不过才放弃这一批，不让一个词吃掉整批素材。
+                raw, drops, ok = soft_chat_tolerant(
+                    lambda msgs: client.chat(msgs, temperature=0.2),
+                    messages,
+                    tag=f"面试抽取 {batch.get('pids') or ''}",
+                    probe=lambda msgs: client.chat(msgs, temperature=0.2, max_tokens=16))
+                if drops:
+                    log.warning("面试抽取已剔除 %d 行后继续：pid %s", len(drops),
+                                batch.get("pids") or "")
+                if not ok:
+                    last_err = "内容策略拦截，剔除后仍无法生成"
+                    log.warning("面试抽取第 %s 次被拦且剔无可剔", attempt + 1)
+                    break
             except Exception as e:      # noqa: BLE001 单批失败不拖垮整篇
                 last_err = str(getattr(e, "message", e))[:120]
                 log.warning("面试抽取请求失败（第 %s 次）: %s", attempt + 1, last_err)

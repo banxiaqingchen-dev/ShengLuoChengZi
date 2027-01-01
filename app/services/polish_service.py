@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core import formats as fmt
+from app.core.policy_soft import soft_chat_with_drop
 from app.core import latinfix as LF
 from app.infra import prompt_store as PS
 from app.core import polish_prompt as PP
@@ -589,7 +590,17 @@ class PolishService:
                     msgs.append({"role": "user", "content": PP.build_polish_retry_user(
                         sorted(set(pids) - set(got)) or pids, reason)})
                 try:
-                    raw = client.chat(msgs, temperature=0.1)
+                    # 被内容策略拦住时先定位并只剔除命中那几行，再重发这一片。
+                    # 以前这里是 client.chat 直调，一片被拦就整片丢掉，精校「完成」
+                    # 了却悄悄少了上百字（回退字数里混着这部分，用户看不出原因）。
+                    raw, drops = soft_chat_with_drop(
+                        lambda m: client.chat(m, temperature=0.1), msgs,
+                        tag=f"精校第 {chunk['index']}/{chunk['total']} 片",
+                        probe=lambda m: client.chat(m, temperature=0.1, max_tokens=16))
+                    if drops:
+                        log.warning("精校第 %d 片被拦，已剔除 %d 行后继续：%s",
+                                    chunk["index"], len(drops),
+                                    " | ".join(r.preview for r in drops[:3]))
                 except Exception as e:  # noqa: BLE001 单片失败不该毁掉整个任务
                     reason = t("请求失败：{err}", err=e)
                     log.warning("精校第 %d 片请求失败：%s", chunk["index"], e)

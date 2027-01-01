@@ -1348,6 +1348,27 @@ class CrispAsrClient:
     def transcribe(self, wav_path: str, model_filename: str, language="auto",
                    prompt="", aligner_filename="", on_slice=None,
                    hotwords="", cancel_check=None, on_repair=None) -> dict:
+        """转写入口：整趟期间登记模型，供界面判断「已加载」。
+
+        池内登记只覆盖池存活的那段；池关闭后主进程补跑失败的片、以及对齐失败块
+        的补齐仍在占着引擎，那两段没有登记会让界面掉回「未加载模型」、按钮错成
+        「启动服务」。所以在入口统一登记一次，出口注销，与池内的引用计数叠加。
+        """
+        held = [f for f in (model_filename, aligner_filename) if f]
+        self._hold_pool_models(held)
+        try:
+            return self._transcribe_impl(
+                wav_path=wav_path, model_filename=model_filename,
+                language=language, prompt=prompt,
+                aligner_filename=aligner_filename, on_slice=on_slice,
+                hotwords=hotwords, cancel_check=cancel_check,
+                on_repair=on_repair)
+        finally:
+            self._release_pool_models(held)
+
+    def _transcribe_impl(self, wav_path: str, model_filename: str, language="auto",
+                         prompt="", aligner_filename="", on_slice=None,
+                         hotwords="", cancel_check=None, on_repair=None) -> dict:
         """转写，返回 verbose_json 兼容字典（含分段与时间轴）。
 
         qwen3 后端的 SessionSegment 只有约 30 秒的 chunk 级时间轴，做字幕不可用。

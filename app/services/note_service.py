@@ -28,7 +28,7 @@ from app.infra.llm_client import (LLMAuthError, LLMClient, LLMConfigError, LLMCo
 from app.infra import prompt_store as PS
 from app.infra.prompt_store import PromptMissing, load_note_prompts, prompt_report
 from app.core import prompt_guard as PG
-from app.core.policy_soft import soft_chat_with_drop
+from app.core.policy_soft import soft_chat_tolerant, soft_chat_with_drop
 
 __all__ = ["NoteService", "NoteError", "NoteBusy", "get_note_service"]
 
@@ -83,7 +83,19 @@ _POLICY_SUSPECTS = (
     "破解", "盗版", "卡密", "激活码", "成品号", "白号", "养号", "接码", "批量注册",
     "黑产", "灰产", "跑分", "洗钱", "诈骗", "赌博", "博彩", "色情", "裸聊",
     "外挂", "私服", "刷单", "薅羊毛", "解封", "封号",
+    # 表外但实测会触发的口语说法：录课里说「墙内扣子」就被上游判成不可生成。
+    # 词表只用于排序核对，判定仍在服务商侧。
+    "墙内", "墙外",
 )
+
+
+def _probe_chat(client: LLMClient, messages: list[dict]) -> str:
+    """探测用极短请求：只让上游判一次输入，不让它真写正文。
+
+    被拦时抛 LLMContentPolicyError（kind=content_policy），二分定位靠这个信号判断；
+    输出截断之类其他异常对定位没意义，抛出去让定位层放弃。
+    """
+    return client.chat(messages, temperature=0.2, max_tokens=16)
 
 
 def _chat_soft(client: LLMClient, messages: list[dict],
@@ -739,16 +751,24 @@ class NoteService:
                     self._progress(job_id, _pct(5, 55, (chunk["index"] - 1) / len(chunks)),
                                    f"分段抽取 {chunk['index']}/{len(chunks)}")
                     try:
-                        text, _drops = soft_chat_with_drop(
+                        text, _drops, _ok = soft_chat_tolerant(
                             lambda msgs: _chat_soft(client, msgs, 0.2),
                             [{"role": "system", "content": map_prompt},
                              {"role": "user", "content": NP.build_map_user(chunk)}],
                             suspects=_POLICY_SUSPECTS,
-                            tag=f"分段抽取 {chunk['index']}/{chunk['total']}")
+                            tag=f"分段抽取 {chunk['index']}/{chunk['total']}",
+                            probe=lambda msgs: _probe_chat(client, msgs))
                         self._dump_dropped(job_id, _drops, "map", chunk)
-                    except LLMContentPolicyError as e:
+                    except LLMContentPolicyError as e:      # 软剔除不再抛策略异常，留作兜底
                         raise self._policy_note("分段抽取阶段", chunk, job_id,
                                                 drops=getattr(e, "drops", None)) from e
+                    if not _ok:
+                        # 这一片剔到只剩底线仍被拦：跳过它，剩下的片照常成篇。
+                        # 早先这里是整单抛错，一个触发词就把整篇笔记清零。
+                        log.warning("分段抽取第 %s/%s 片被拦且剔无可剔，跳过该片",
+                                    chunk["index"], chunk["total"])
+                        self._dump_skipped(job_id, chunk, _drops, "map")
+                        continue
                     parts.append((chunk["index"], text))
                 self._progress(job_id, 58.0, "归并候选池")
                 try:
@@ -860,6 +880,33 @@ class NoteService:
             return ""
 
     @staticmethod
+    def _dump_skipped(job_id: str, chunk: Optional[dict], drops, stage: str) -> str:
+        """剔无可剔、被整片跳过的素材单独落盘。
+
+        跳过意味着这一片的原文没能进笔记，用户得知道少了什么，所以原文全量落盘，
+        和剔除清单分开存：那份是「删了哪几行」，这份是「整片没进来」。
+        """
+        try:
+            folder = paths.logs_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            index = (chunk or {}).get("index") or 0
+            target = folder / (f"note_policy_skipped_{job_id or 'job'}"
+                               f"_{stage}_c{index}.txt")
+            rows = (chunk or {}).get("rows") or []
+            head = [
+                f"=== 整片跳过：{stage} 第 {index} 片 ===",
+                f"剔除 {len(drops or [])} 行后仍被模型内容策略拦截，这一片没有进入笔记。",
+                f"该片共 {len(rows)} 段。原文如下：",
+                "",
+            ]
+            body = [str(t or "") for _, t in rows]
+            target.write_text("\n".join(head + body), encoding="utf-8")
+            return str(target)
+        except Exception:  # noqa: BLE001 仅用于事后核对，落盘失败不阻断生成
+            log.exception("跳过片落盘失败 job=%s stage=%s", job_id, stage)
+            return ""
+
+    @staticmethod
     def _dump_dropped(job_id: str, drops, stage: str,
                       chunk: Optional[dict] = None) -> str:
         """自动剔除的行单独落盘，提示词里少掉的段落用户能逐条核对。"""
@@ -929,8 +976,9 @@ class NoteService:
                 tips += (f"\n\n这一片共 {len(rows)} 段 / {chars} 字。以下段落含容易被拦的表述，"
                          f"先改这些：\n{listed}")
             else:
-                tips += (f"\n\n这一片共 {len(rows)} 段 / {chars} 字。本地没检出常见敏感表述，"
-                         f"需要从 {cls._pid_label(chunk['start_pid'])} 起逐段核对。")
+                tips += (f"\n\n这一片共 {len(rows)} 段 / {chars} 字。本地词表没命中，"
+                         f"上游也不指名具体段落，需要从 {cls._pid_label(chunk['start_pid'])} "
+                         f"起逐段核对。")
             dumped = cls._dump_blocked(chunk, job_id or "")
             if dumped:
                 tips += f"\n这一片原文已单独存到：{dumped}"
@@ -950,12 +998,18 @@ class NoteService:
             merged: list[tuple[int, str]] = []
             groups = [parts[i:i + batch] for i in range(0, len(parts), batch)]
             for group in groups:
-                _text, _drops = soft_chat_with_drop(
+                _text, _drops, _ok = soft_chat_tolerant(
                     lambda msgs: _chat_soft(client, msgs, 0.1),
                     [{"role": "system", "content": prompt},
                      {"role": "user", "content": NP.build_merge_user(group)}],
-                    suspects=_POLICY_SUSPECTS, tag=f"候选池归并 L{level}")
+                    suspects=_POLICY_SUSPECTS, tag=f"候选池归并 L{level}",
+                    probe=lambda msgs: _probe_chat(client, msgs))
                 self._dump_dropped(job_id, _drops, "merge")
+                if not _ok:
+                    # 归并被拦到剔无可剔：退化为原文直拼，内容不全但成篇还能继续
+                    _text = "\n".join(f"[{i}] {t}" for i, t in group)
+                    log.warning("候选池归并 L%s 组被拦，退化为原文直拼 %d 份",
+                                level, len(group))
                 merged.append((len(merged) + 1, _text))
                 done += 1
                 if on_step:
@@ -963,12 +1017,16 @@ class NoteService:
             parts = merged
             if level > 4:  # 防御：极端长文不再无限分层
                 break
-        pool, _drops = soft_chat_with_drop(
+        pool, _drops, _ok = soft_chat_tolerant(
             lambda msgs: _chat_soft(client, msgs, 0.1),
             [{"role": "system", "content": prompt},
              {"role": "user", "content": NP.build_merge_user(parts)}],
-            suspects=_POLICY_SUSPECTS, tag="候选池归并")
+            suspects=_POLICY_SUSPECTS, tag="候选池归并",
+            probe=lambda msgs: _probe_chat(client, msgs))
         self._dump_dropped(job_id, _drops, "merge")
+        if not _ok:
+            pool = "\n".join(t for _, t in parts if t)
+            log.warning("候选池归并被拦，退化为原文直拼 %d 份", len(parts))
         if on_step:
             on_step(1.0)
         return pool
@@ -991,10 +1049,14 @@ class NoteService:
             except LLMContentPolicyError:
                 # 流式被拦没有中间态可用，退回非流式按行剔除重发整篇
                 log.warning("成篇流式被内容策略拦截，退回非流式剔除重试 job=%s", job_id)
-        text, _drops = soft_chat_with_drop(
+        text, _drops, _ok = soft_chat_tolerant(
             lambda msgs: _chat_soft(client, msgs, 0.3), messages,
-            suspects=_POLICY_SUSPECTS, tag="成篇生成")
+            suspects=_POLICY_SUSPECTS, tag="成篇生成",
+            probe=lambda msgs: _probe_chat(client, msgs))
         self._dump_dropped(job_id, _drops, "reduce")
+        if not _ok:
+            # 素材剔到只剩底线仍过不了，成篇没有内容可交，这里只能报错
+            raise self._policy_note("成篇生成阶段", None, job_id, drops=_drops)
         if on_delta:
             on_delta(1.0)
         return text
@@ -1014,13 +1076,18 @@ class NoteService:
                 on_step(round_no)
             log.warning("Key 笔记末句不完整，发起续写 %d/%d 当前 %d 字",
                         round_no, CONTINUE_MAX_ROUNDS, len(text))
-            extra, _drops = soft_chat_with_drop(
+            extra, _drops, _ok = soft_chat_tolerant(
                 lambda msgs: _chat_soft(client, msgs, 0.3),
                 [{"role": "system", "content": prompt},
                  {"role": "user",
                   "content": NP.build_continue_user(text, CONTINUE_TAIL_CHARS)}],
-                suspects=_POLICY_SUSPECTS, tag="续写补全")
+                suspects=_POLICY_SUSPECTS, tag="续写补全",
+                probe=lambda msgs: _probe_chat(client, msgs))
             self._dump_dropped(job_id, _drops, "continue")
+            if not _ok:
+                # 续写被拦不算失败：正文已经写出来了，收尾即可
+                log.warning("续写补全被拦，保留已有正文 %d 字收尾", len(text))
+                break
             extra = self._clean(extra)
             merged = _stitch(text, extra)
             if merged == text:      # 模型没给出新内容，再问也是重复

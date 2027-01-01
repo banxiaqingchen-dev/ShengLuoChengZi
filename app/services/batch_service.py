@@ -185,6 +185,9 @@ class BatchService:
         for i, it in enumerate(items):
             it.setdefault("idx", i + 1)
             it.setdefault("order", it["idx"])
+            # no 是显示序号，创建时按列表位置冻结，之后不再变。
+            # 旧批次没有这个字段，按加载时的列表位置回填，正好回到创建顺序。
+            it.setdefault("no", i + 1)
             it.setdefault("name", Path(str(it.get("source_path") or "")).name)
             it.setdefault("source_path", "")
             it.setdefault("kind", "audio")
@@ -341,6 +344,7 @@ class BatchService:
             items.append({
                 "idx": idx,
                 "order": idx,
+                "no": idx,
                 "name": p.name,
                 "source_path": str(p),
                 "kind": "video" if ext in VIDEO_EXTS else "audio",
@@ -436,6 +440,7 @@ class BatchService:
             if snap.get("job_id"):
                 current = {
                     "idx": cur.get("idx"),
+                    "no": cur.get("no") or cur.get("idx"),
                     "status": snap.get("status"),
                     "percent": float(snap.get("percent") or 0.0),
                     "detail": str(snap.get("detail") or ""),
@@ -461,7 +466,9 @@ class BatchService:
                     e = float(snap.get("eta") or 0.0)
                     eta_current = e if e > 0 else 0.0
             else:
-                current = {"idx": cur.get("idx"), "status": cur.get("status"),
+                current = {"idx": cur.get("idx"),
+                           "no": cur.get("no") or cur.get("idx"),
+                           "status": cur.get("status"),
                            "percent": 0.0, "detail": "", "elapsed": 0.0, "eta": 0.0}
 
         # elapsed 口径（§14.7 第 9 条）：已花时间按「时间戳均非 null 且非 cached」统计，
@@ -542,6 +549,7 @@ class BatchService:
 
             # 整批取消后重新开始：取消的项排回队列，按「继续转写」语义重跑（不改互斥位）
             if st == "cancelled":
+                # 原位恢复，不排到队尾：显示序号与调度顺序都接着前面的走
                 self._requeue_items(b, lambda it: it.get("status") == "cancelled")
                 self._cancel_requested.pop(batch_id, None)
 
@@ -573,15 +581,24 @@ class BatchService:
         threading.Thread(target=self._run_loop, args=(batch_id,), daemon=True).start()
         return self._summary(batch_id)
 
-    def _requeue_items(self, b: dict, match) -> None:
-        """把命中的项排回队尾，清掉上一轮的 job 痕迹。调用方负责持锁与落盘。"""
+    def _requeue_items(self, b: dict, match, to_tail: bool = False) -> None:
+        """把命中的项排回队列，清掉上一轮的 job 痕迹。调用方负责持锁与落盘。
+
+        to_tail 决定是否重排调度顺序：
+        - 取消整批后继续、被打断的项恢复，都按原位排（to_tail=False）：
+          剩余项原本排在已完成项之后，order 不动就是「接着前面的跑」。
+          重排到队尾会让显示序号从 45 跳起来，看着像任务变多了。
+        - 单条重试才排到队尾（to_tail=True）。
+        显示序号 no 一律不动，它是创建时冻结的。
+        """
         for it in b.get("items") or []:
             if not match(it):
                 continue
-            b["seq"] = int(b.get("seq") or 0) + 1
+            if to_tail:
+                b["seq"] = int(b.get("seq") or 0) + 1
+                it["order"] = b["seq"]
             it.update({
                 "status": "queued",
-                "order": b["seq"],
                 "job_id": "",
                 "error": "",
                 "cached": False,
@@ -661,6 +678,7 @@ class BatchService:
                 raise BatchBadRequest(
                     f"第 {item_idx} 项当前是 {cur_st}，只能重试 failed / skipped / cancelled；"
                     f"已完成的项请新建批次")
+            # 单条重试排到队尾：只改调度顺序 order，显示序号 no 保持创建时的值
             b["seq"] = int(b.get("seq") or 0) + 1
             it.update({
                 "status": "queued",
