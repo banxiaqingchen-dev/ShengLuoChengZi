@@ -859,31 +859,36 @@ def _trim_long_repeat(segments: list[dict], min_dup: int = 15) -> int:
 
 
 # ── 引擎幻觉剔除 ─────────────────────────────────────────
-# 中文素材上模型偶尔会凭空补出整句英文（Good. Then, through the large model,
-# based on your RAG. / That's good.），来源是训练语料里的字幕句。这些段没有
-# 汉字、成句、夹在中文段之间，是纯噪声；真实英文专名（RAG、ChatGPT、
-# Transformer）只有一两个词、不带英文虚词，不能跟着一起删。
-_EN_FUNC_WORDS = frozenset("""
-a an the of to and or is are was were be been being we you your yours i it its
-that this these those with for on in at by as from then there here what which
-who how why not but so if do does did done have has had will would can could
-should may might must just very too also well okay ok
+# 中文素材上模型会补出训练语料里的英文字幕句（Good. Then, through the large
+# model, based on your RAG. / That's good.），也会把中文语音翻译成英文再输出。
+# 前者与课程内容毫无关系，是噪声；后者是有效内容，删了就丢信息。判据必须只打
+# 前者：命中幻觉模板句式，或整簇都是零碎口水词。
+_HALLUC_PATTERNS = re.compile(
+    r"based on your|thank(?:s| you) for watching|please subscribe|"
+    r"like and subscribe|see you next time|good[.,]? then|that'?s good|"
+    r"is jason|is mark|we use this standard framework|amara\.org|字幕",
+    re.I)
+# 零碎口水英文：整簇每个词都在表里才删。术语（Function Calling、RAG、
+# DeepSeek）不在表里，讲师的短英文回答也不会全是这些词。
+_IDLE_WORDS = frozenset("""
+ok okay good yeah yes no well so then right thank thanks bye ah oh
 """.split())
-_SENT_END = set(".!?。！？…")
 _EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\u2019\-]*")
+_SENT_END = set(".!?。！？…")
 
 
 def _drop_foreign_hallucinations(segments: list[dict],
                                  min_cjk_ratio: float = 0.6,
-                                 min_words: int = 3,
-                                 min_func: int = 2) -> int:
-    """剔除中文素材里被引擎凭空补出的整句英文段，返回删掉的段数。
+                                 max_idle_sec: float = 4.0,
+                                 max_idle_words: int = 3) -> int:
+    """剔除中文素材里被引擎凭空补出的英文噪声段，返回删掉的段数。
 
-    三个条件同时满足才动手，宁可漏删也不误删真实英文：
-    1. 全文汉字占非空白字符 >= min_cjk_ratio，纯英文素材一律不动
-    2. 连续若干段都不含汉字，且英文单词数 >= min_words
-    3. 这段英文里虚词（the / your / that / we / is …）出现 >= min_func 次
-       真实术语不带虚词，只有成句英文才带，这一条把 RAG 这类词保下来
+    先要求全文汉字占非空白字符 >= min_cjk_ratio（纯英文素材一律不动），
+    再按簇判定，命中任一条件才删：
+    1. 命中幻觉模板句式（based on your …／That's good／Is Jason 之类）
+    2. 整簇时长 <= max_idle_sec 且词数 <= max_idle_words，且每个词都是口水词
+    句子被中文段截断时（簇首带前导空格、簇末不带句末标点）一律不删，否则会
+    留下「产品经理有不同的 / 然后 t to be a most」这种断口。
     """
     if not segments:
         return 0
@@ -908,8 +913,6 @@ def _drop_foreign_hallucinations(segments: list[dict],
             if _CJK_RE.search(t) or not _EN_WORD_RE.search(t):
                 break
             j += 1
-        # 句子被中文段截断时（前有空格开头、末段不带句末标点），删掉会留半截词，
-        # 宁可留着让正文读，也不制造「产品经理有不同的 / 然后 t to be a most」这种断口
         head_raw = segments[i].get("text") or ""
         tail_raw = (segments[j - 1].get("text") or "").strip()
         if head_raw[:1].isspace() or not tail_raw or tail_raw[-1] not in _SENT_END:
@@ -918,8 +921,15 @@ def _drop_foreign_hallucinations(segments: list[dict],
         merged = " ".join((segments[k].get("text") or "").strip()
                           for k in range(i, j))
         words = _EN_WORD_RE.findall(merged)
-        func = [w for w in words if w.lower() in _EN_FUNC_WORDS]
-        if len(words) >= min_words and len(func) >= min_func:
+        try:
+            dur = (float(segments[j - 1].get("end") or 0.0)
+                   - float(segments[i].get("start") or 0.0))
+        except (TypeError, ValueError):
+            dur = 0.0
+        hit_tpl = bool(_HALLUC_PATTERNS.search(merged))
+        idle = (dur <= max_idle_sec and 0 < len(words) <= max_idle_words
+                and all(w.lower().strip(".,!?") in _IDLE_WORDS for w in words))
+        if hit_tpl or idle:
             _log.info("剔除引擎幻觉英文段：%.1f-%.1f 秒，%d 段，%r",
                       segments[i].get("start") or 0.0,
                       segments[j - 1].get("end") or 0.0,
