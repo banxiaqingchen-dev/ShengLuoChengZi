@@ -23,6 +23,7 @@ job_runner._finish_segments 这个统一出口）。
 from __future__ import annotations
 
 import re
+import zlib
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
@@ -38,6 +39,7 @@ __all__ = [
     "TermSurface", "TermGroup", "TermFixPlan",
     "KIND_MERGE", "KIND_BRAND", "KIND_CASE", "KIND_NEAR",
     "AUTO_KINDS", "build_plan", "normalize_segments", "normalize_text",
+    "text_signature",
 ]
 
 KIND_MERGE = "merge"
@@ -218,6 +220,24 @@ def _seg_text(seg) -> str:
     if isinstance(seg, dict):
         return str(seg.get("text") or "")
     return str(getattr(seg, "text", "") or "")
+
+
+def text_signature(segments) -> dict:
+    """段落文本指纹：段数 + 字符数 + CRC32。
+
+    用途是判断磁盘上的扫描报告是否还对应当前文本。报告在转写后处理时落盘，
+    之后文本还可能被精校替换、撤销归一、手工改段改掉，指纹对不上就说明报告过期，
+    必须按当前段落重算，否则替换页会一直显示已经统一掉的那批建议。
+    """
+    segs = 0
+    chars = 0
+    h = 0
+    for seg in segments or []:
+        txt = _seg_text(seg)
+        segs += 1
+        chars += len(txt)
+        h = zlib.crc32(txt.encode("utf-8"), h)
+    return {"segments": segs, "chars": chars, "crc32": h & 0xFFFFFFFF}
 
 
 # ── 分型 ───────────────────────────────────────────────

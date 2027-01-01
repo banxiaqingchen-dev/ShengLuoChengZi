@@ -271,13 +271,18 @@ class ReplaceService:
         prompt = T.suggest_prompt(job.segments, protect_extra=cfg["protect"])
 
         path = self._termfix_path(job_id)
-        # 报告若是「归一之后写的、但不是按归一后文本重算的」老快照，就作废重算，
-        # 否则刷新页面会再次看到刚统一掉的那批建议
+        # 报告失效有两条判据，命中任一条都要按当前段落重算：
+        # 1) 「归一之后写的、但不是按归一后文本重算的」老快照；
+        # 2) 文本指纹与报告里记的不一致（精校替换、撤销归一、手工改段都会让旧报告失真）。
+        # 少了第 2 条，转写时落盘的报告会一直挂在界面上，用户点「统一」却只会看到「已是统一写法」。
+        sig = T.text_signature(job.segments)
         stale = False
         if use_cache and path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 stale = bool(data.get("applied_at")) and not data.get("scanned_after_apply")
+                if not stale and data.get("text_sig") != sig:
+                    stale = True
                 if not stale:
                     data.setdefault("suggested_prompt", prompt)
                     data["groups"] = [g for g in (data.get("groups") or [])
@@ -291,18 +296,17 @@ class ReplaceService:
                             protect_extra=cfg["protect"])
         data = plan.as_dict()
         data.update({"ok": True, "cached": False, "auto_kinds": list(cfg["auto_kinds"]),
-                     "suggested_prompt": prompt,
+                     "suggested_prompt": prompt, "text_sig": sig,
                      "groups": [g for g in data["groups"] if g["changed"] > 0]})
-        if stale:
-            # 重算结果写回，下次进页面直接用，不用再扫
-            try:
-                kept = data.get("applied_at")
-                path.write_text(json.dumps({**data, "cached": False,
-                                            "scanned_after_apply": True,
-                                            **({"applied_at": kept} if kept else {})},
-                                           ensure_ascii=False, indent=2), encoding="utf-8")
-            except OSError:
-                pass
+        # 重算结果写回，下次进页面直接用，不用再扫
+        try:
+            kept = data.get("applied_at")
+            path.write_text(json.dumps({**data, "cached": False,
+                                        "scanned_after_apply": True,
+                                        **({"applied_at": kept} if kept else {})},
+                                       ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
         return data
 
     @staticmethod
@@ -435,6 +439,7 @@ class ReplaceService:
                          "suggested_prompt": T.suggest_prompt(
                              new_segs, protect_extra=cfg["protect"]),
                          "applied_kinds": use_kinds, "applied_stats": stats,
+                         "text_sig": T.text_signature(new_segs),
                          "applied_at": time.time(), "scanned_after_apply": True})
             data["groups"] = [g for g in data["groups"] if g.get("changed", 0) > 0]
             self._termfix_path(job_id).write_text(

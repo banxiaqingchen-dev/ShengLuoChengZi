@@ -842,7 +842,24 @@ class JobRunner:
             )
             kinds = [k for k in (cfg.get("auto_kinds") or list(tf.AUTO_KINDS))]
             new_segs, stats = tf.normalize_segments(segments, plan, kinds)
-            self._write_termfix_report(job_id, plan, kinds, stats, new_segs or segments)
+            applied = int(stats.get("matched") or 0) > 0
+            report_plan, report_segs = plan, (new_segs or segments)
+            if applied:
+                # 报告必须按归一后的段落重算：把归一前的 plan 落盘，替换页会一直显示
+                # 刚被统一掉的那批建议（3.6.9 之前的现象），用户点「统一」只会得到
+                # 「已是统一写法」。重算失败则退回原 plan，不拖垮转写。
+                try:
+                    report_plan = tf.build_plan(
+                        new_segs,
+                        near=bool(cfg.get("near", True)),
+                        ratio=float(cfg.get("near_ratio", 90.0) or 90.0),
+                        protect_extra=protect,
+                    )
+                    report_segs = new_segs
+                except Exception as e:             # noqa: BLE001
+                    _log.warning("术语归一报告重算失败：%s", e)
+            self._write_termfix_report(job_id, report_plan, kinds, stats, report_segs,
+                                       applied=applied)
             if stats.get("matched", 0) > 0:
                 _log.info("术语归一：%s 处 / %s 段 / %s 组（%s）",
                           stats.get("matched"), stats.get("segments"),
@@ -855,8 +872,13 @@ class JobRunner:
 
     @staticmethod
     def _write_termfix_report(job_id: str, plan, kinds: list, stats: dict,
-                              segments: list) -> None:
-        """把扫描结果落盘到 data/jobs/<id>/termfix.json，供替换页回看/二次应用。"""
+                              segments: list, applied: bool = False) -> None:
+        """把扫描结果落盘到 data/jobs/<id>/termfix.json，供替换页回看/二次应用。
+
+        applied=True 表示本次转写已按归一后的段落改写文本：报告必须是重算后的结果，
+        并带上 applied_at / scanned_after_apply，否则替换页读缓存会一直显示已统一掉的建议。
+        segments 传的是与 plan 对应的那批段落，指纹（text_sig）按它算，供替换页校验是否过期。
+        """
         import json
 
         from app.core import termfix as _tf
@@ -865,7 +887,13 @@ class JobRunner:
             data = plan.as_dict()
             data.update({"auto_kinds": list(kinds), "auto_stats": stats,
                          "suggested_prompt": _tf.suggest_prompt(segments or []),
+                         "text_sig": _tf.text_signature(segments or []),
                          "scanned_at": time.time()})
+            if applied:
+                data.update({"applied_kinds": list(kinds), "applied_at": time.time(),
+                             "scanned_after_apply": True})
+            data["groups"] = [g for g in (data.get("groups") or [])
+                              if int(g.get("changed") or 0) > 0]
             p = paths.job_dir(job_id) / "termfix.json"
             p.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                          encoding="utf-8")
