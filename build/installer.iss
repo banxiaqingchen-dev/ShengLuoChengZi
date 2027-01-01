@@ -13,7 +13,7 @@
 ; 顶栏关闭与任务栏“关闭窗口”共用 OnCloseQuery，行为一致。
 
 #define MyAppName "声落成字"
-#define MyAppVersion "3.6.10"
+#define MyAppVersion "3.6.11"
 #define MyAppExeName "WhisperStudio.exe"
 
 #ifndef OutDir
@@ -49,6 +49,12 @@ OutputDir={#OutDir}
 OutputBaseFilename=Shengluo_Setup_{#MyAppVersion}
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\app_icon.ico
+#ifdef SPAN
+; 分包模式：setup.exe 只含引导，载荷落在 setup-*.bin。
+; 单文件 270 MB 每次冷启都要被 Defender 全量解压扫描，约 40 s；分包后 exe 仅数百 KB，可秒开。
+DiskSpanning=yes
+DiskSliceSize=2000000000
+#endif
 Compression=lzma2/fast
 SolidCompression=no
 WizardStyle=modern
@@ -162,7 +168,8 @@ var
   CloseZone: TPanel;
   BtnClose: TBitmapImage;
 
-  HeroText: TBitmapImage;
+  HeroTitle: TNewStaticText;
+  HeroSub: TNewStaticText;
   BigLogo: TBitmapImage;
   BtnPrimary: TBitmapImage;
   LnkCust: TNewStaticText;
@@ -433,7 +440,8 @@ end;
 
 procedure HideAll();
 begin
-  HeroText.Visible := False;
+  HeroTitle.Visible := False;
+  HeroSub.Visible := False;
   BigLogo.Visible := False;
   BtnPrimary.Visible := False;
   LnkCust.Visible := False;
@@ -471,7 +479,8 @@ procedure ShowHome();
 begin
   HideAll;
   BigLogo.Visible := True;
-  HeroText.Visible := True;
+  HeroTitle.Visible := True;
+  HeroSub.Visible := True;
   BtnPrimary.Visible := True;
   LnkCust.Visible := True;
   LayoutHomeRow;
@@ -672,11 +681,28 @@ begin
   BigLogo.Top := ZY(70);
   Bmp(BigLogo, 'logo_big.bmp', 160, 160);
 
-  HeroText := TBitmapImage.Create(WizardForm);
-  HeroText.Parent := WizardForm;
-  HeroText.Left := ZX((VW - 460) div 2);
-  HeroText.Top := ZY(238);
-  Bmp(HeroText, 'title_home.bmp', 460, 70);
+  // 标题与副标题用文本渲染：版本号取自 #define MyAppVersion，
+  // 不再烧进 title_home.bmp，否则改版本后界面仍显示旧号。
+  HeroTitle := NewText(WizardForm, '{#MyAppName}  {#MyAppVersion}', 18);
+  HeroTitle.Parent := WizardForm;
+  HeroTitle.AutoSize := False;
+  HeroTitle.WordWrap := False;
+  HeroTitle.Alignment := taCenter;
+  HeroTitle.Font.Style := [fsBold];
+  HeroTitle.Left := ZX((VW - 460) div 2);
+  HeroTitle.Top := ZY(238);
+  HeroTitle.Width := ZX(460);
+  HeroTitle.Height := ZY(40);
+
+  HeroSub := NewTextGray(WizardForm, '语音高精度转写 数据不出域 安全有保障', 9);
+  HeroSub.Parent := WizardForm;
+  HeroSub.AutoSize := False;
+  HeroSub.WordWrap := False;
+  HeroSub.Alignment := taCenter;
+  HeroSub.Left := ZX((VW - 460) div 2);
+  HeroSub.Top := ZY(278);
+  HeroSub.Width := ZX(460);
+  HeroSub.Height := ZY(22);
 
   BtnPrimary := TBitmapImage.Create(WizardForm);
   BtnPrimary.Parent := WizardForm;

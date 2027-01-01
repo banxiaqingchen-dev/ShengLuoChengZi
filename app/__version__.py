@@ -9,4 +9,4 @@ Inno Setup 安装脚本、前端关于页、API 的 /api/health 都从这里取�
 
 from __future__ import annotations
 
-__version__ = "3.6.10"
+__version__ = "3.6.11"
