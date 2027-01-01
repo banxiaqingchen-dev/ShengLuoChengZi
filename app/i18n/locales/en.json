@@ -279,6 +279,7 @@
   "模型缺失：{name}": "Model missing: {name}",
   "正在停止": "Stopping",
   "正在停止（已终止推理进程）": "Stopping (inference process terminated)",
+  "正在关闭本程序，安装向导将在约 {p1} 秒后自动弹出": "Closing the app. The installer will open in about {p1} seconds.",
   "正在推理": "Inferring",
   "正在生成全部格式文件": "Generating all output formats",
   "正在精校，先取消再删除": "Polishing in progress. Cancel it before deleting.",

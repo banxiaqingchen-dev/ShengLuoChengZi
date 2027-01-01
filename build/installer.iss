@@ -56,6 +56,12 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ShowLanguageDialog=no
 RestartIfNeededByRun=no
+; 安装前先认出正在运行的实例。没有 AppMutex 时安装器不认识运行中的客户端，
+; 直接进「正在释放文件」，被占用的 exe / dll 让进度停在 0% 不动。
+; 客户端在「立即更新」后也会先自己退出，这里只是双保险。
+AppMutex=Local\ShengluoDesktop
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

@@ -8,9 +8,11 @@ GitHub Releases 的最新一条，与 `app.__version__` 比对，有新版就交
   这不是通用下载器，避免被当成任意文件落地通道。
 - 下载只落到 `data/updates/`，先写 `.part` 再改名，并校验字节数与资产声明一致。
   半截文件不会被当成安装包。
-- 安装只调起安装向导（Inno Setup），**不静默替换**。程序正在运行时静默覆盖
-  会在文件占用上失败，留下半装状态；交给安装器自己请求关闭程序，用户能看到
-  每一步。开发态（非打包）只回报路径，由人手动运行。
+- 安装只调起安装向导（Inno Setup），**不静默替换**。顺序反过来：先把本进程
+  退干净，再由独立的 cmd 延时拉起安装向导。旧做法是拉着安装器等 Restart
+  Manager 关自己，实测卡在「正在释放文件」0%：主进程还在收尾，引擎进程池与
+  WebView2 子进程继续占着 exe 与 `_internal` 里的 dll。开发态（非打包）只
+  回报路径，由人手动运行。
 
 检查结果有内存缓存与磁盘缓存两层（默认 6 小时）：GitHub 未认证 API 每小时
 只有 60 次，界面每次启动都打一遍会撞限流。
@@ -21,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 import ssl
 import subprocess
@@ -44,6 +47,50 @@ DEFAULT_REPO = "banxiaqingchen-dev/ShengLuoChengZi"
 _CHUNK = 1 << 20
 _CONNECT_TIMEOUT = 8
 _READ_TIMEOUT = 60
+
+# 关窗到进程真正退出实测 1~3 秒（停引擎、收 WebView2 子进程、释放 7860/8080），
+# 留 5 秒再拉安装向导，避免它一上来就撞上被占用的文件。
+_SETUP_DELAY_SEC = 5
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_SETUP_ARGS = "/CLOSEAPPLICATIONS /NORESTART"
+
+
+def _launch_setup_later(path: Path, delay_sec: int = _SETUP_DELAY_SEC) -> None:
+    """用一个脱离本进程的 cmd 延时拉起安装向导。
+
+    不能直接把安装器挂在本进程下面：本进程马上要退出，收尾会牵连子进程，
+    安装器还没释放完文件就断了。`DETACHED_PROCESS` 让 cmd 独立存活；
+    `ping -n` 只用来占时间，不依赖控制台，静默窗口下也能用。
+    """
+    inner = 'ping -n %d 127.0.0.1 >nul & start "" "%s" %s' % (
+        max(2, int(delay_sec)), path, _SETUP_ARGS)
+    subprocess.Popen(["cmd.exe", "/c", inner],
+                     creationflags=_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP,
+                     close_fds=True, cwd=str(path.parent))
+
+
+def _schedule_self_quit() -> None:
+    """等安装请求的响应写回界面之后退出本进程。
+
+    关窗走正常退出路径，主线程会接着停 uvicorn、跑 `_shutdown_cleanup()`；
+    拿不到窗口时由 `desktop.request_quit()` 自己跑一遍清理。最后 `os._exit`
+    兜底，保证旧进程不会一直占着文件让安装器干等。
+    """
+    def _quit() -> None:
+        time.sleep(0.8)  # 先让 /update/install 的响应回到界面
+        try:
+            from app import desktop
+            closed = desktop.request_quit()
+            _log.info("更新安装：请求退出桌面窗 -> %s", closed)
+            if closed:
+                time.sleep(_SETUP_DELAY_SEC + 4)
+        except Exception:  # noqa: BLE001 退出路径一律不抛
+            _log.exception("更新安装：请求退出失败，直接结束进程")
+        _log.info("更新安装：结束进程，交棒给安装向导")
+        os._exit(0)
+
+    threading.Thread(target=_quit, name="quit-for-update").start()
 
 
 def _ver_tuple(text: str) -> tuple[int, ...]:
@@ -375,7 +422,13 @@ class UpdateService:
 
     # ── 安装 ────────────────────────────────────────────
     def install(self) -> dict:
-        """调起安装向导。不静默、不主动退出，交给安装器请求关闭程序。"""
+        """先排好延时拉起安装向导，再让本进程退出。
+
+        旧做法是拉起安装器、自己继续跑，指望 `/CLOSEAPPLICATIONS` 通过 Restart
+        Manager 把客户端关掉。实测卡死：安装器已经进到「正在释放文件」，进度停在
+        0%，而主进程、引擎进程池、WebView2 子进程都还占着 exe 与 `_internal` 里的
+        dll，安装器重试也过不去。现在反过来，本进程先退干净。
+        """
         prog = self.progress()
         path = Path(prog.get("path") or "")
         if prog.get("status") != "done" or not path.is_file():
@@ -386,17 +439,16 @@ class UpdateService:
                     "message": t("已下载安装包。当前是源码运行，不自动安装，"
                                  "请手动运行：{p1}", p1=str(path))}
         try:
-            # /CLOSEAPPLICATIONS 让安装器自己请求关闭正在运行的实例，
-            # /NORESTART 不重启系统。不带 /SILENT，用户能看到每一步。
-            subprocess.Popen([str(path), "/CLOSEAPPLICATIONS", "/NORESTART"],
-                             close_fds=True)
+            _launch_setup_later(path)
         except Exception as e:  # noqa: BLE001
             _log.warning("调起安装包失败：%s", e)
             return {"ok": False, "mode": "failed", "path": str(path),
                     "message": t("调起安装包失败：{p1}", p1=e)}
-        _log.info("已调起安装向导：%s", path)
+        _log.info("已排入安装向导：%s（本进程即将退出）", path)
+        _schedule_self_quit()
         return {"ok": True, "mode": "launched", "path": str(path),
-                "message": t("安装向导已启动，按提示完成后重新打开程序")}
+                "message": t("正在关闭本程序，安装向导将在约 {p1} 秒后自动弹出",
+                             p1=_SETUP_DELAY_SEC)}
 
     # ── 一次性取全量状态 ────────────────────────────────
     def state(self) -> dict:

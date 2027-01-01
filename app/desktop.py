@@ -434,6 +434,9 @@ def run(host: str = "127.0.0.1", preferred_port: int = 7860,
         text_select=True,
     )
     api.bind(window)
+    # 更新安装要用：先把桌面窗关掉，主流程才会走完 server 收尾与退出清理。
+    global _WINDOW
+    _WINDOW = window
 
     state: dict = {"server": None, "loaded": False}
 
@@ -842,6 +845,31 @@ def _close_splash() -> None:
         pyi_splash.close()
     except Exception:  # noqa: BLE001
         pass
+
+
+_WINDOW = None
+
+
+def request_quit() -> bool:
+    """外部请求退出（更新安装用）：关掉桌面窗，让主流程走完退出清理。
+
+    返回 True 表示已经关窗，主线程随后会停 uvicorn 再跑 `_shutdown_cleanup()`；
+    拿不到窗口或关窗失败时，这里自己先跑一遍清理再返回 False，调用方可以直接
+    结束进程，不至于把引擎和端口留在原地。
+    """
+    w = _WINDOW
+    if w is not None:
+        try:
+            w.destroy()
+            _log.info("已请求关闭桌面窗")
+            return True
+        except Exception:  # noqa: BLE001 关不掉就走下面的强制清理
+            _log.exception("关闭桌面窗失败，改为直接清理")
+    try:
+        _shutdown_cleanup()
+    except Exception:  # noqa: BLE001
+        _log.exception("退出清理失败")
+    return False
 
 
 def _shutdown_cleanup() -> None:
