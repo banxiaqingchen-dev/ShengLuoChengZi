@@ -13,7 +13,7 @@
 ; 顶栏关闭与任务栏“关闭窗口”共用 OnCloseQuery，行为一致。
 
 #define MyAppName "声落成字"
-#define MyAppVersion "3.6.12"
+#define MyAppVersion "3.6.14"
 #define MyAppExeName "WhisperStudio.exe"
 
 #ifndef OutDir

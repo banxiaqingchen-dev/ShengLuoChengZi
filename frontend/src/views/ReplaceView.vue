@@ -2458,7 +2458,7 @@ onUnmounted(() => ivStopPoll())
 
             <PromptParamsBox section="polish" :title="t('精校偏好')" />
 
-            <!-- 英文原形校准：只改中文语境里夹带的英文专名与技术词，人名地名公司名不动 -->
+            <!-- 英文原形校准：只把说成英文却写成汉字音近字的术语改回英文原形，本来就说中文的词不动 -->
             <div class="mt-4 rounded-md border border-line px-4 py-3">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-body font-medium text-ink-1">{{ t('英文原形校准') }}</span>
@@ -2496,7 +2496,7 @@ onUnmounted(() => ivStopPoll())
               </div>
 
               <p class="mt-2 text-meta text-ink-3">
-                {{ t('只改中文语境里夹带的英文专名与技术词，人名、地名、公司名一律不动。候选来自精校产物，识别不准的逐条取消即可。') }}
+                {{ t('只把语音里说的是英文、却被写成汉字音近字的术语改回英文原形，例如「方身括领」改回 Function Calling。本来就说中文的词一律不动，像「工作流」不会改成 workflow，「大模型」「竞品」也不会被配上英文，人名、地名、公司名同样不动。候选来自精校产物，识别不准的逐条取消即可。') }}
               </p>
 
               <div v-if="lfCands.length" class="mt-3 max-h-[200px] space-y-2 overflow-auto">

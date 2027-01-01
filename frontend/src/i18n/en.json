@@ -217,7 +217,7 @@
   "只删纯语气词与结巴重复": "Drops filler words and stutter repeats",
   "只在字数没到但时长明显超限时强制断开。": "Split only when duration exceeds limit",
   "只在本地扫，不发模型请求": "Local scan only, no model calls",
-  "只改中文语境里夹带的英文专名与技术词，人名、地名、公司名一律不动。候选来自精校产物，识别不准的逐条取消即可。": "Only fixes English names and tech terms inside Chinese text; names, places and companies untouched. Candidates come from polished output; untick the wrong ones.",
+  "Only restores terms that were spoken in English but transcribed as Chinese sound-alike characters, e.g. 方身括领 back to Function Calling. Words actually spoken in Chinese are left alone (工作流 stays 工作流, not workflow; 大模型 and 竞品 get no English either), names, places and companies untouched. Candidates come from polished output; untick the wrong ones.": "Only restores terms that were spoken in English but transcribed as Chinese sound-alike characters, e.g. 方身括领 back to Function Calling. Words actually spoken in Chinese are left alone (工作流 stays 工作流, not workflow); names, places and companies untouched. Candidates come from polished output; untick the wrong ones.",
   "只跑前 3 片，不落盘，用来先看效果": "First 3 chunks only, nothing saved",
   "可固化": "Ready",
   "可改上面的额外关键词再扫，或勾「强制全篇」按全篇提炼（成本更高、结果可能不聚焦）": "Edit the extra keywords and rescan, or tick Force full text (costlier, less focused).",

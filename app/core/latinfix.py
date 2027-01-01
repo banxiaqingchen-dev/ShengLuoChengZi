@@ -8,17 +8,27 @@
    标记缺失或格式不对时整段当正文、清单置空，最坏情况等于只跑精校。
 2. 过滤：清单要过四道闸才进候选表，宁可少改也不误改人名地名口语词。
 
-边界：只改中文语境里夹带的英文专名与技术词；已是英文原形、缩写型号、
-纯中文口语一律不动。大小写归一归 termfix 的 case 类，不在这里做。
+边界：只修「语音说的明明是英文、转写却写成汉字音近字」这一种走音，
+例如媒体里说的是 Function Calling，转写写成「方身括领」，才改回英文原形。
+语音本来就说中文的词一律不动，哪怕它恰好有英文术语对应（工作流不改 workflow、
+大模型不改 large model、竞品不改 competitor）。已是英文原形、缩写型号、
+纯中文口语同样不动。大小写归一归 termfix 的 case 类，不在这里做。
 """
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Iterable, Sequence
+
+try:                                       # 读音与词典判据来自 L3 那套工具，缺依赖时降级放行
+    from app.core import translit as _translit
+except Exception:                          # noqa: BLE001
+    _translit = None
 
 __all__ = [
     "MARK_OPEN", "MARK_CLOSE", "KINDS", "extract_marked", "parse_term_lines",
     "build_candidates", "apply_picks", "cn_ratio", "count_of", "context_ok",
+    "is_plausible", "ZH_COMMON_TERMS",
 ]
 
 # 固定标记：写在正文 JSON 之后另起一段。选尖括号加全大写词，正文里几乎不会自然出现。
@@ -56,9 +66,118 @@ STOP_NAMES: frozenset[str] = frozenset({
 # 数字/型号形态：GPT-4、RTX 4090、v3.6.1 这类不进校准
 _MODEL_LIKE = re.compile(r"\d")
 
+# 中文里本来就有的词：语音说的就是中文，只是恰好有英文对应术语。
+# 主体判据是 jieba 词典（见 `_cn_word_like`），这张表只补词典漏收的，
+# 实测 150 个常见技术/业务词里漏这 11 个，另加几个高频误报。
+ZH_COMMON_TERMS: frozenset[str] = frozenset({
+    "运维", "排期", "埋点", "赋能", "调优", "回滚", "全栈", "缩容", "触达",
+    "日活", "月活", "工作流", "拉齐", "打法", "组合", "画像", "分群", "召回",
+    "曝光", "渗透率", "覆盖率", "留存率", "漏斗", "转化", "灰度", "中台",
+    "看板", "抓手", "落地", "沉淀", "矩阵", "链路", "痛点", "口径", "维度",
+    "阈值", "白名单", "黑名单", "限流", "熔断", "降级", "兜底", "闭环",
+    "复盘", "迭代", "原型", "验收", "重构", "架构", "模块", "组件",
+})
+
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+# 纯英文 find 的替换原形必须与它长得像：走音是同一个词听错，拼写差得远就不是走音，
+# 是模型按语义硬猜（Broke→CO-STAR 0.167、Mayer→AI Engineer 0.375，实测全错）。
+# 阈值 0.55：Promput→Prompt 0.923、Jason→JSON 0.889、Course→Cursor 0.667 放行，
+# ABTax→A/B Test 0.462、Charmand→Markdown 0.375 拒掉。
+EN_SIMILAR_MIN = 0.55
+
 WINDOW = 12          # 上下文窗口：find 前后各 12 字
 CN_MIN_RATIO = 0.30  # 窗口里中文字符占比下限
 MAX_CANDIDATES = 120
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+_DICT_READY = False
+
+
+def _ensure_dict() -> None:
+    """把 jieba 词典催起来。
+
+    jieba 是懒加载的：词典没 build 完时 `get_FREQ` 对任何词都返回 None，
+    正常中文词会被当成没收录的音译串放过去（实测首次调用「产品」就被放过）。
+    """
+    global _DICT_READY
+    if _DICT_READY or _translit is None:
+        return
+    jb = getattr(_translit, "jieba", None)
+    if jb is not None:
+        try:
+            jb.initialize()
+        except Exception:      # noqa: BLE001 词典起不来就别拦，宁可放过去
+            return
+    _DICT_READY = True
+
+
+def _jieba():
+    return getattr(_translit, "jieba", None)
+
+
+def _isolated_singles(cjk: str) -> int:
+    """把这串汉字用词典词盖住，最少要剩几个光杆单字。
+
+    「大模型」= 大 + 模型，剩 1 个；「智能简史」= 智能 + 简史，剩 0 个；
+    「方身括领」四个字谁都配不上，剩 4 个。正常中文句子里的词几乎都是
+    词典词，音译串是照着英文读音挑字拼的，凑不出词，所以这个数能分开两类。
+    """
+    n = len(cjk)
+    inf = n + 1
+    cost = [inf] * (n + 1)
+    cost[0] = 0
+    for i in range(n):
+        if cost[i] >= inf:
+            continue
+        base = cost[i]
+        if base + 1 < cost[i + 1]:
+            cost[i + 1] = base + 1
+        for j in range(i + 2, n + 1):
+            if _cn_freq(cjk[i:j]) is not None and base < cost[j]:
+                cost[j] = base
+    return cost[n]
+
+
+def _cn_freq(seg: str):
+    jb = _jieba()
+    if jb is None:
+        return None
+    try:
+        return jb.get_FREQ(seg)
+    except Exception:      # noqa: BLE001
+        return None
+
+
+def _cn_word_like(word: str) -> bool:
+    """这个词像不像正常中文词。
+
+    像，就说明语音里说的是中文，模型只是顺手配了个英文术语，那不是走音是翻译，
+    改了就是错的（界面里「大模型 → large model」「竞品 → competitor」都属于这种）。
+
+    判据只有一条：拿词典词去盖，剩几个光杆单字。
+    - 整串就是两个汉字：一律算中文词，不动。「竞品」「运维」「排期」jieba 都没收，
+      但两字音译（扣的、多克）价值远不如误改一个正常词代价大，宁可放过。
+    - 三个汉字以上：剩 0 到 1 个单字算中文词；剩 2 个以上算音译串。
+    - 汉字夹英文（「方身calling」）：按汉字部分算，不吃两字豁免。
+    """
+    if not _has_cjk(word) or _translit is None:
+        return False
+    _ensure_dict()
+    cjk = "".join(c for c in word if _has_cjk_char(c))
+    if len(cjk) < 2:
+        return False
+    if len(cjk) == 2 and len(cjk) == len(word):
+        return True
+    return _isolated_singles(cjk) <= 1
+
+
+def _has_cjk_char(ch: str) -> bool:
+    return bool(_CJK_RE.match(ch))
 
 
 def cn_ratio(text: str) -> float:
@@ -158,7 +277,7 @@ def _reject(find: str, repl: str) -> bool:
         return True
     if find == repl:
         return True
-    if find in STOP_WORDS or find in STOP_NAMES:
+    if find in STOP_WORDS or find in STOP_NAMES or find in ZH_COMMON_TERMS:
         return True
     if len(find) < 2:
         return True
@@ -171,10 +290,24 @@ def _reject(find: str, repl: str) -> bool:
     # 建议原形必须是英文写法
     if not _EN_ONLY.match(repl):
         return True
+    # 纯英文的 find：替换原形得跟它长得像，否则不是走音而是模型按语义猜的。
+    # 走音的定义是同一个词听错，拼写不会差到完全无关。
+    if not _has_cjk(find) and difflib.SequenceMatcher(
+            None, find.lower(), repl.lower()).ratio() < EN_SIMILAR_MIN:
+        return True
+    # 含汉字的：本来就说中文的词不动。语音里说的是「工作流」，模型顺手配了个 workflow，
+    # 那不是走音，是翻译，改了就是错的。
+    if _has_cjk(find) and _cn_word_like(find):
+        return True
     # 型号/版本号：任一侧带数字都不碰
     if _MODEL_LIKE.search(find) or _MODEL_LIKE.search(repl):
         return True
     return False
+
+
+def is_plausible(find: str, repl: str) -> bool:
+    """外部复用同一套形态判据，让存量的旧候选也按新口径过一遍。"""
+    return not _reject(find, repl)
 
 
 def context_ok(text: str, find: str) -> tuple[bool, list[str]]:

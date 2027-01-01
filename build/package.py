@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import shutil
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -93,6 +95,11 @@ REQUIRED = [
 EXCLUDE_MODULES = [
     "gradio", "gradio_client", "pytest", "matplotlib", "IPython",
     "notebook", "pandas", "scipy", "tkinter",
+    # 英文原形校准只用 jieba 的词频词典（app/core/translit._in_dict），
+    # 拼音比对那条链路已弃用，pypinyin 与 jieba 的分词/词性/LAC 子包都是纯负重：
+    # 实测整包不带时 627.0 MB，全带时 660.3 MB，这四样占 28 MB。
+    "pypinyin",
+    "jieba.analyse", "jieba.posseg", "jieba.lac_small",
 ]
 
 # 产物里绝不允许出现的目录名
@@ -331,6 +338,46 @@ def verify_output(dist: Path) -> int:
     return problems
 
 
+def trim_jieba_data(dist_target: Path) -> None:
+    """剪掉 jieba 里用不到的数据文件。
+
+    PyInstaller 的 jieba hook 会把整个包的数据都收进来，但英文原形校准只查词频：
+    运行时只读 jieba/dict.txt（5.1 MB）和 finalseg 的 HMM 三件套（1.3 MB）。
+    词性标注、关键词抽取、LAC 模型一次都用不到，留着就是 23 MB 白送。
+    """
+    pkg = dist_target / "_internal" / "jieba"
+    if not pkg.is_dir():
+        print("\n=== 裁剪 jieba 冗余数据 ===")
+        print("  未找到 jieba 包，跳过")
+        return
+    dropped = 0
+    stuck: list[str] = []
+    for name in ("analyse", "posseg", "lac_small", "finalseg/lac_small"):
+        target = pkg / name
+        if not target.exists():
+            continue
+        size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file())
+        # PyInstaller 刚写完 COLLECT，文件句柄与杀软扫描可能还压着，rmtree 会静默失败；
+        # 早先带 ignore_errors=True 时账面释放 23.5 MB、目录其实一个没少。这里退避重试。
+        for attempt in range(4):
+            try:
+                shutil.rmtree(target)
+                break
+            except Exception as exc:                       # noqa: BLE001
+                if attempt == 3:
+                    stuck.append(f"{name}（{type(exc).__name__}）")
+                else:
+                    time.sleep(0.5 * (attempt + 1))
+        if target.exists():
+            stuck.append(f"{name}（仍存在）")
+        else:
+            dropped += size
+    print("\n=== 裁剪 jieba 冗余数据 ===")
+    print(f"  释放 {dropped / 1024 / 1024:.1f} MB")
+    if stuck:
+        print("  [警告] 以下目录没删掉，产物会偏大：" + "、".join(stuck))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="WhisperStudio")
@@ -425,6 +472,7 @@ def main() -> int:
         print(f"PyInstaller 失败，退出码 {ret}")
         return ret
 
+    trim_jieba_data(dist_target)
     return 0 if verify_output(dist_target) == 0 else 1
 
 

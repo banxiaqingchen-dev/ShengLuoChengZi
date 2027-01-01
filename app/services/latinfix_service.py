@@ -104,10 +104,17 @@ class LatinFixService:
         return data
 
     def _refresh(self, candidates: list[dict], text: str) -> list[dict]:
-        """按当前精校稿重算次数与上下文；已经改掉的（次数为 0）就不再列为待选。"""
+        """按当前精校稿重算次数与上下文；已经改掉的（次数为 0）就不再列为待选。
+
+        顺带按最新的形态判据过一遍：旧版本产物里存下来的误报（把本来就说中文的
+        「工作流」列成 workflow 这种）在这一步就被清掉，不用重跑精校。
+        """
         out: list[dict] = []
         for row in candidates or []:
             find = str(row.get("find") or "")
+            if not LF.is_plausible(find, str(row.get("replace") or "")):
+                log.info("丢弃不符合判据的旧候选：%s -> %s", find, row.get("replace"))
+                continue
             n = LF.count_of(text, find)
             if n <= 0:
                 continue
@@ -191,6 +198,9 @@ class LatinFixService:
             find = str(p.get("find") or "").strip()
             repl = str(p.get("replace") or "").strip()
             if not find or not repl or find == repl:
+                continue
+            # 前端可能还留着旧的候选缓存，应用前再卡一次判据
+            if not LF.is_plausible(find, repl):
                 continue
             hit = table.get(find) or {}
             norm.append({"find": find, "replace": repl,
