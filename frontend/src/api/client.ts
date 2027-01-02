@@ -20,6 +20,7 @@ import type {
   EnvReport,
   GlossaryApplyResult,
   GlossaryDict,
+  GlossaryDomainOption,
   GlossaryEntryIn,
   GlossaryEntryResult,
   GlossaryPlan,
@@ -231,10 +232,24 @@ export const api = {
   /** 往自定义词表加词（写入 config/glossary/user.json，热加载生效） */
   glossaryAdd: (entry: GlossaryEntryIn) => post<GlossaryEntryResult>('/api/glossary/entries', entry),
   /** 删除自定义词条（内置词条不可删） */
-  glossaryRemove: (canonical: string) =>
-    del<GlossaryEntryResult>(`/api/glossary/entries?canonical=${encodeURIComponent(canonical)}`),
+  glossaryRemove: (canonical: string, domain = '') =>
+    del<GlossaryEntryResult>(
+      `/api/glossary/entries?canonical=${encodeURIComponent(canonical)}` +
+        (domain ? `&domain=${encodeURIComponent(domain)}` : ''),
+    ),
+  /**
+   * 撤回一条已固化的术语：降回 guard 并记一次负分，满两次整条映射禁用。
+   * 自动写回的前提就是这个入口，先能撤回来再谈自动。
+   */
+  glossaryRevoke: (canonical: string, domain = '') =>
+    post<GlossaryEntryResult>(
+      `/api/glossary/revoke?canonical=${encodeURIComponent(canonical)}` +
+        (domain ? `&domain=${encodeURIComponent(domain)}` : ''),
+    ),
   /** 丢弃缓存强制重载词表 */
   glossaryReload: () => post<{ ok: boolean; total: number }>('/api/glossary/reload'),
+  /** 可选行业表（第一项 id 为空串＝自动判定） */
+  glossaryDomains: () => get<GlossaryDomainOption[]>('/api/glossary/domains'),
 
   // ── 英文原形校准（精校顺带产出的清单）──
   /** 取候选：精校时顺带产出的清单，次数按当前精校稿重算 */

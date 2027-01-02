@@ -465,6 +465,22 @@ class ReplaceService:
     def _glossary_path(self, job_id: str) -> Path:
         return paths.job_dir(job_id) / "glossary.json"
 
+    def _glossary_domain(self, job) -> str:
+        """本任务用的行业表，判定口径与转写阶段同一套。
+
+        不一致的后果很具体：转写时按 ai_pm 表能认出 SVLang，到了精校页扫描却用
+        general 表，候选列表里根本没有这条，用户会觉得词表在转写阶段生效、在精校
+        页失效。
+        """
+        try:
+            return G.resolve_domain(
+                str(getattr(job, "source_path", "") or ""),
+                str(getattr(job, "title", "") or ""),
+                str(getattr(getattr(job, "options", None), "domain", "") or ""),
+                self._glossary_cfg())[0] or "general"
+        except Exception:
+            return "general"
+
     def glossary_plan(self, job_id: str) -> dict:
         """扫描词典可固化的位置：转写时已固化过的记 applied，未固化的记待办。"""
         job = self._store.get(job_id)
@@ -474,7 +490,7 @@ class ReplaceService:
             return {"ok": False, "message": t("该任务没有可固化的段落")}
 
         cfg = self._glossary_cfg()
-        entries = G.entries_from_config(cfg)
+        entries = G.entries_from_config(cfg, self._glossary_domain(job))
         # 全量（含 GUARD 级）扫一遍：页面要能看到「待确认」的候选
         _, scan = G.apply_segments(job.segments, entries, force_guard=True, dry_run=True)
         # 当前档位真实可改的处数；dry_run 下 matched 恒为 0，容量在 plan_count 里
@@ -543,7 +559,7 @@ class ReplaceService:
             return {"ok": False, "mode": "error", "message": t("该任务没有可固化的段落")}
 
         cfg = self._glossary_cfg()
-        entries = G.entries_from_config(cfg)
+        entries = G.entries_from_config(cfg, self._glossary_domain(job))
         wanted = [str(k) for k in (keys or []) if str(k)]
         if wanted:
             keyset = set(wanted)

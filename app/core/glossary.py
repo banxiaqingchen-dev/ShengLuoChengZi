@@ -72,6 +72,9 @@ class GlossaryEntry:
     #: 是否进 qwen3 的「热词偏置」通道（system turn，不吃前文窗口，容量大）
     #: 与 prompt 分开两个标记：同一条术语可能在一条通道里有害、在另一条里有用
     hotword: bool = True
+    #: 行业归属。general 是跨行业基底表，任何任务都参与；其余只在对应行业
+    #: 任务里参与。72.4% 的英文术语只出现在单份稿里，全局表收不下，只能按行业分。
+    domain: str = "general"
 
     @property
     def key(self) -> str:
@@ -81,10 +84,10 @@ class GlossaryEntry:
 
 def _e(canonical: str, variants: Iterable[str], tier: str = TIER_AUTO,
        contexts: Iterable[str] = (), tag: str = "ai", prompt: bool = False,
-       hotword: bool = True) -> GlossaryEntry:
+       hotword: bool = True, domain: str = "general") -> GlossaryEntry:
     return GlossaryEntry(canonical=canonical, variants=tuple(variants), tier=tier,
                          contexts=tuple(contexts), tag=tag, prompt=prompt,
-                         hotword=hotword)
+                         hotword=hotword, domain=domain)
 
 
 # ── 内置词表 ───────────────────────────────────────────────
@@ -183,6 +186,127 @@ DEFAULT_ENTRIES: tuple = (
     _e("Whisper", (r"whisper",), TIER_GUARD, ("模型", "转写", "识别", "语音"), "brand",
        hotword=False),
 )
+
+
+# ── 行业增量表 ─────────────────────────────────────────────
+# 分法：一张 general 基底表（上面的 DEFAULT_ENTRIES）加若干行业增量表，不做
+# 每行业一张全量表。依据是实测：43 份有效稿里 72.4% 的英文术语只出现在一份稿
+# 内，全局表要覆盖就得几千条、字符预算直接爆；而且同一课程库内部也在分叉，
+# SGLang 那节的 kvcache / pageattention 与增长策略那节的 GMV / ROI 没有交集。
+#
+# 入选标准两条：变体是现场真实错形（termfix 交叉统计、走音统计、OOV 扫描三路
+# 取样），且该形态在正常文本里几乎不可能合法出现。大小写混写一律不收 ——
+# termfix 的 case 类改写实测是负收益（attention 9 对 Attention 4，把句首大写
+# 改回小写）。走音类给 TIER_GUARD 加邻域证据，宁可漏改也不误改。
+DOMAIN_ENTRIES: dict = {
+    "ai_pm": (
+        # termfix 实测（107 份稿交叉统计）：SVLang 7、SBLang 5、SDLang 4、SVGLang 3
+        # 等 11 种表面，全是无意义串，无条件改
+        _e("SGLang", ("SVLang", "SBLang", "SDLang", "SVGLang", "SAGLang", "SAGlang",
+                      "SCVLang", "SELang", "SVDLang", "SbLang", "Svlang"),
+           tag="brand", domain="ai_pm"),
+        # OOV 扫描：obscore 23 次，全篇单一错形，termfix 按本文自投票抓不到
+        _e("Obsidian", ("obscore",), tag="brand", domain="ai_pm"),
+        # 走音：coser 38 / costar 12 / co-star 2，靠邻域证据压误改
+        _e("CO-STAR", ("coser", "costar", "co-star", "coster"), TIER_GUARD,
+           ("提示词", "框架", "角色", "输出", "结构", "任务", "模型"), "abbr",
+           domain="ai_pm"),
+        # 真错形：promput 42 次。连写形态（UserPromput）不在此列，边界断言会挡住
+        _e("Prompt", ("promput", "prompto", "promptu", "promp"), tag="ai",
+           domain="ai_pm"),
+        _e("Cursor", ("courser",), tag="brand", domain="ai_pm"),
+        _e("Notion", ("nothink",), tag="brand", domain="ai_pm"),
+        _e("ECharts", ("echarts", "Echarts"), tag="brand", domain="ai_pm"),
+        _e("Llama", ("llama", "LLama"), tag="brand", domain="ai_pm"),
+        _e("Kimi", ("KiMi",), tag="brand", domain="ai_pm"),
+        _e("ModelScope", ("modelscope", "Modelscope"), tag="brand", domain="ai_pm"),
+        _e("DeFi", ("Defi", "DEFI"), tag="abbr", domain="ai_pm"),
+        _e("AI Agent", ("AIAgent", "AIagent", "AAIAgent"), tag="ai", domain="ai_pm"),
+    ),
+}
+
+#: 标题 / 文件名关键词，只用于选表（不做内容级判定）。命中数达阈值才认。
+DOMAIN_HINTS: dict = {
+    "ai_pm": ("产品经理", "prd", "需求评审", "提示词", "大模型", "ai产品",
+              "增长", "竞品", "用户画像", "商业化", "智能体"),
+}
+
+#: 行业表的显示名（只用于界面下拉，不参与判定）
+DOMAIN_LABELS: dict = {
+    "ai_pm": "AI 产品经理",
+}
+
+
+def domain_options() -> list:
+    """给界面用的行业表清单。
+
+    第一项是「自动判定」，值为空串：交给 resolve_domain 按目录映射与标题
+    关键词自己选。后面每项带上该表自带的条数，让人知道选它能多带多少词。
+    """
+    out = [{"id": "", "label": "自动判定", "entries": 0}]
+    for domain, rows in DOMAIN_ENTRIES.items():
+        out.append({
+            "id": domain,
+            "label": DOMAIN_LABELS.get(domain) or domain,
+            "entries": len(rows),
+        })
+    return out
+
+#: 内置表全集（general + 全部行业增量），仓储层合并时用它作基底
+ALL_BUILTIN_ENTRIES: tuple = DEFAULT_ENTRIES + tuple(
+    entry for rows in DOMAIN_ENTRIES.values() for entry in rows)
+
+
+def entries_for_domain(entries: Optional[Iterable[GlossaryEntry]] = None,
+                       domain: str = "") -> tuple:
+    """按行业筛表：general 永远参与，domain 命中时并入该行业的增量条目。
+
+    general 永远参与是误选兜底 —— 选错行业表时不会全表失效，最多多带几十条
+    不相关词，收尾固化只按 variants 匹配，不会改错字。
+    """
+    src = entries if entries is not None else ALL_BUILTIN_ENTRIES
+    want = str(domain or "").strip().lower()
+    out: list = []
+    for entry in src:
+        own = (getattr(entry, "domain", "") or "general").strip().lower()
+        if own == "general" or (want and own == want):
+            out.append(entry)
+    return tuple(out)
+
+
+def resolve_domain(source_path: str = "", title: str = "", manual: str = "",
+                   cfg: Optional[dict] = None) -> tuple:
+    """判定本次任务用哪张行业表，返回 (domain, 依据)。
+
+    优先级：手选 > 目录映射 > 标题关键词打分 > general。不做 LLM 判定：
+    成本不划算，判错了也没法向用户解释。
+    """
+    want = str(manual or "").strip().lower()
+    if want:
+        return want, "manual"
+    cfg = cfg or {}
+    rules = cfg.get("domains") if isinstance(cfg.get("domains"), dict) else {}
+    path = str(source_path or "").replace("/", "\\").lower()
+    best_len = 0
+    hit = ""
+    for prefix, name in rules.items():
+        p = str(prefix or "").replace("/", "\\").lower()
+        if p and path.startswith(p) and len(p) > best_len:
+            best_len = len(p)
+            hit = str(name or "").strip().lower()
+    if hit:
+        return hit, "path"
+    text = ("%s %s" % (title or "", source_path or "")).lower()
+    score: dict = {}
+    for name, hints in DOMAIN_HINTS.items():
+        n = sum(1 for hint in hints if hint.lower() in text)
+        if n:
+            score[name] = n
+    if score:
+        name, n = max(score.items(), key=lambda kv: kv[1])
+        if n >= 2:
+            return name, "title"
+    return "general", "default"
 
 
 # ── 编译 ───────────────────────────────────────────────────
@@ -429,17 +553,18 @@ def _replace_seg_text(seg, new_text: str):
         return seg
 
 
-def entries_from_config(cfg: Optional[dict]) -> tuple:
+def entries_from_config(cfg: Optional[dict], domain: str = "") -> tuple:
     """内置词表 + 用户词表（config/glossary/*.json 与 config.glossary.custom）。
 
     词表文件改动会在下次调用时自动生效（按 mtime/大小判定），无需重启程序。
     仓储层异常一律降级为「只用内置词表」，绝不拖垮转写主流程。
+    domain 非空时并入该行业的增量表；general 表永远参与。不传等于只用 general。
     """
     try:
         from app.core.glossary_store import load_entries
-        return load_entries(cfg)
+        return entries_for_domain(load_entries(cfg), domain)
     except Exception:
-        return tuple(DEFAULT_ENTRIES)
+        return entries_for_domain(ALL_BUILTIN_ENTRIES, domain)
 
 
 # ── 应用 ───────────────────────────────────────────────────
@@ -650,7 +775,9 @@ def prompt_terms(entries: Optional[Iterable[GlossaryEntry]] = None,
 
 
 #: 热词通道的默认预算：qwen3 的热词进 system turn，不吃 224 token 的 prompt
-#: 窗口，按实测 1.5 秒 / 1000 字符的代价放到 1500 字符、120 条。
+#: 窗口。1500 字符 / 120 条只是本项目的默认值，可被 glossary.hotword_max_chars
+#: 与 glossary.hotword_limit 覆盖，后端引擎侧没有硬约束。加长后的解码耗时
+#: 还没在产品进程内实测过，调大之前自己量一遍，别拿这两个数当实测结论。
 HOTWORD_LIMIT = 120
 HOTWORD_MAX_CHARS = 1500
 

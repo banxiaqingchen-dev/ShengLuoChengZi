@@ -13,7 +13,7 @@ import { t } from '@/i18n'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { api, ApiError } from '@/api/client'
-import type { BatchItem } from '@/api/types'
+import type { BatchItem, GlossaryDomainOption } from '@/api/types'
 import TranscribeEngineCard from '@/components/TranscribeEngineCard.vue'
 import TranscribeParamsCard from '@/components/TranscribeParamsCard.vue'
 import WsButton from '@/components/WsButton.vue'
@@ -231,6 +231,16 @@ const translate = persistedRef('batch-translate', false)
 const vad = persistedRef('batch-vad', true)
 const align = persistedRef('batch-align', true)
 const keepAudio = persistedRef('batch-keep-audio', false)
+/** 行业表：空串＝每个任务各自按源目录与标题自动判定 */
+const glossaryDomain = persistedRef('batch-glossary-domain', '')
+const domainOptions = ref<GlossaryDomainOption[]>([])
+async function loadDomainOptions() {
+  try {
+    domainOptions.value = await api.glossaryDomains()
+  } catch {
+    domainOptions.value = []
+  }
+}
 
 /** 强制对齐只对精准转写（CrispASR）有意义，与转写页口径一致 */
 const isQwen = computed(() => engineTab.value === 'crispasr')
@@ -270,6 +280,7 @@ async function createBatch() {
         vad: Boolean(vad.value),
         align: Boolean(align.value),
         keep_audio: Boolean(keepAudio.value),
+        domain: glossaryDomain.value,
       },
       Boolean(reuseCache.value),
     )
@@ -472,6 +483,7 @@ function itemError(it: BatchItem): string {
 // ── 生命周期 ────────────────────────────────────────────
 onMounted(() => {
   detectNativePicker()
+  void loadDomainOptions()
   void initEngine()
   if (store.batchId) void store.openBatch(store.batchId)
   else void store.restoreLatest()
@@ -567,6 +579,8 @@ onBeforeUnmount(() => {
           v-model:vad="vad"
           v-model:align="align"
           v-model:keep-audio="keepAudio"
+          v-model:domain="glossaryDomain"
+          :domains="domainOptions"
           :is-qwen="isQwen"
           :hint="t('整批共用同一套参数。')"
           id-prefix="bt"
@@ -718,7 +732,7 @@ onBeforeUnmount(() => {
                     <div class="flex flex-nowrap items-center justify-start gap-3 -ml-px">
                       <WsButton v-if="it.status==='done'" size="sm" variant="ghost" class="!px-0" @click="reveal(it)">{{ t('结果') }}</WsButton>
                       <WsButton v-if="canRetry(it)" size="sm" variant="ghost" class="!px-0" :disabled="store.busy" @click="doRetry(it)">{{ t('重试') }}</WsButton>
-                      <WsButton v-if="it.status!==done && it.status!==skipped" size="sm" variant="ghost" class="!px-0" :disabled="store.busy" @click="doRemoveItem(it)">{{ t('移除') }}</WsButton>
+                      <WsButton v-if="it.status!=='done' && it.status!=='skipped'" size="sm" variant="ghost" class="!px-0" :disabled="store.busy" @click="doRemoveItem(it)">{{ t('移除') }}</WsButton>
                     </div>
                   </td>
                 </tr>

@@ -69,6 +69,7 @@ def _options(inp: schemas.OptionsIn) -> TranscribeOptions:
         temperature=float(inp.temperature or 0.0),
         keep_audio=bool(inp.keep_audio),
         align=bool(inp.align),
+        domain=str(inp.domain or ""),
     )
 
 

@@ -55,6 +55,8 @@ __all__ = [
     "upsert",
     "remove",
     "reload",
+    "tally",
+    "revoke",
 ]
 
 USER_FILE_NAME = "user.json"
@@ -62,6 +64,11 @@ _MAX_FILE_BYTES = 4 * 1024 * 1024
 _SPLIT_RE = re.compile(r"[\s_\-]+")
 _KEY_STRIP_RE = re.compile(r"[\s_\-]+")
 _TIERS = ("auto", "guard")
+#: 自动写回的晋升闸：guard 级累计命中到这里、且没有被撤销过，才升 auto。
+#: 先有撤销入口再开自动写回，这个顺序不能颠倒。
+PROMOTE_HITS = 2
+#: 撤销负分累计到这里，词条直接删除（用户两次否掉同一个映射，说明它错了）
+DROP_NEG = 2
 
 _LOCK = threading.RLock()
 _CACHE: dict = {
@@ -123,7 +130,8 @@ def _as_list(value) -> list:
 
 
 def _norm_item(item, default_tier: str = "auto", default_tag: str = "custom",
-               default_prompt: bool = False, source: str = "") -> Optional[dict]:
+               default_prompt: bool = False, source: str = "",
+               default_domain: str = "general") -> Optional[dict]:
     """把一条原始条目规范化为内部结构；无法使用时返回 None。"""
     if isinstance(item, str):
         item = {"canonical": item}
@@ -135,6 +143,21 @@ def _norm_item(item, default_tier: str = "auto", default_tag: str = "custom",
     tier = _norm_tier(item.get("tier"), default_tier)
     tag = str(item.get("tag") or item.get("group") or "").strip() or default_tag or "custom"
     prompt = bool(item.get("prompt", default_prompt))
+    # 行业归属：缺省落到 general。老数据没有这个字段，读进来就是 general，
+    # 与「general 永远参与」的选表规则天然兼容，不需要迁移脚本。
+    domain = str(item.get("domain") or default_domain or "general").strip().lower() or "general"
+    # 晋升闸计数：hits 是无争议命中次数，neg 是被用户撤销的负分次数。
+    try:
+        hits = max(int(item.get("hits") or 0), 0)
+    except (TypeError, ValueError):
+        hits = 0
+    try:
+        neg = max(int(item.get("neg") or 0), 0)
+    except (TypeError, ValueError):
+        neg = 0
+    # 禁用标记：与内置同名的用户映射被撤回两次后不再删除条目，改为禁用。
+    # 删掉的话内置那条 auto 规则会接着改写，用户会觉得撤销没生效。
+    disabled = bool(item.get("disabled"))
     contexts = tuple(dict.fromkeys(
         str(c).strip() for c in _as_list(item.get("contexts") if "contexts" in item else item.get("context"))
         if str(c).strip()))
@@ -158,6 +181,10 @@ def _norm_item(item, default_tier: str = "auto", default_tag: str = "custom",
         "contexts": contexts,
         "tag": tag,
         "prompt": prompt,
+        "domain": domain,
+        "hits": hits,
+        "neg": neg,
+        "disabled": disabled,
         "source": source,
     }
 
@@ -237,16 +264,45 @@ def _legacy_custom(cfg) -> list:
 
 # ── 合并与缓存 ──────────────────────────────────────────────
 def _merge(items) -> tuple:
-    """内置词表 + 用户词表合并：同名词条合变体、tier 取更宽松、contexts 并集。"""
-    from app.core.glossary import DEFAULT_ENTRIES, GlossaryEntry
+    """内置词表 + 用户词表合并：同名同行业的条目合变体、tier 取更宽松、contexts 并集。
 
-    merged = list(DEFAULT_ENTRIES)
-    index = {_key(e.canonical): i for i, e in enumerate(merged)}
+    索引键是 (归一写法, domain)：同一写法在 general 与某行业各有一条时互不覆盖，
+    否则行业表里的 Prompt 会把 general 里那条 guard 级的 Prompt 顶成 auto。
+    内置表里同 canonical 的多条规则（RAG / PaaS 各三档）本来就不合并，这里保持。
+    """
+    from app.core.glossary import ALL_BUILTIN_ENTRIES, GlossaryEntry
+
+    # 被禁用的用户映射连同同键内置条目一起剔除：用户撤回两次的意思是
+    # 「这条映射不要再用」，只删 user.json 那行会让内置 auto 规则接着改写。
+    dropped_keys = {(_key(it["canonical"]), str(it.get("domain") or "general"))
+                    for it in items if it.get("disabled")}
+    merged = [e for e in ALL_BUILTIN_ENTRIES
+              if (_key(e.canonical), (e.domain or "general")) not in dropped_keys]
+    index = {(_key(e.canonical), (e.domain or "general")): i
+             for i, e in enumerate(merged)}
     for item in items:
-        key = _key(item["canonical"])
+        if item.get("disabled"):
+            continue
+        domain = str(item.get("domain") or "general")
+        key = (_key(item["canonical"]), domain)
         if key in index:
             cur = merged[index[key]]
-            tier = "auto" if "auto" in (cur.tier, item["tier"]) else "guard"
+            # tier 口径（自动写回的正确性靠这三条守着）：
+            # 1) 撤回过的映射一律 guard，不再无条件改写；
+            # 2) 经晋升闸验证过的 auto 可以越过内置 guard；
+            # 3) 其余情况不让内置那条 auto 把用户的 guard 顶回 auto，
+            #    否则用户在页面上撤销完，下一轮又被改回去。
+            hits = int(item.get("hits") or 0)
+            neg = int(item.get("neg") or 0)
+            user_tier = str(item.get("tier") or "guard")
+            if neg:
+                tier = "guard"
+            elif user_tier == "auto" and hits >= PROMOTE_HITS:
+                tier = "auto"
+            elif cur.tier == "auto" and user_tier == "auto":
+                tier = "auto"
+            else:
+                tier = "guard"
             merged[index[key]] = GlossaryEntry(
                 canonical=cur.canonical,
                 variants=tuple(dict.fromkeys([*cur.variants, *item["variants"]])),
@@ -254,6 +310,8 @@ def _merge(items) -> tuple:
                 contexts=tuple(dict.fromkeys([*cur.contexts, *item["contexts"]])),
                 tag=cur.tag or item["tag"],
                 prompt=bool(cur.prompt or item["prompt"]),
+                hotword=bool(cur.hotword),
+                domain=cur.domain,
             )
         else:
             merged.append(GlossaryEntry(
@@ -263,6 +321,7 @@ def _merge(items) -> tuple:
                 contexts=item["contexts"],
                 tag=item["tag"],
                 prompt=item["prompt"],
+                domain=domain,
             ))
             index[key] = len(merged) - 1
     return tuple(merged)
@@ -290,7 +349,7 @@ def load_entries(cfg=None, force: bool = False) -> tuple:
     with _LOCK:
         if not force and _CACHE["sig"] == sig:
             return _CACHE["entries"]
-        from app.core.glossary import DEFAULT_ENTRIES
+        from app.core.glossary import ALL_BUILTIN_ENTRIES
 
         items: list = []
         for path in _iter_files():
@@ -302,8 +361,9 @@ def load_entries(cfg=None, force: bool = False) -> tuple:
             "sig": sig,
             "entries": entries,
             "items": tuple(items),
-            "builtin": len(DEFAULT_ENTRIES),
-            "custom_keys": frozenset(_key(it["canonical"]) for it in items),
+            "builtin": len(ALL_BUILTIN_ENTRIES),
+            "custom_keys": frozenset((_key(it["canonical"]),
+                                      str(it.get("domain") or "general")) for it in items),
         })
         return entries
 
@@ -341,22 +401,36 @@ def _pretty(pattern: str) -> str:
 
 
 def snapshot(cfg=None) -> dict:
-    """按术语聚合后的词表（同一术语的内置多条规则合并成一行）。"""
+    """按术语聚合后的词表（同一术语同行业的规则合并成一行）。
+
+    聚合键是 (归一写法, domain)：行业表里的 Prompt 与 general 里那条 Prompt
+    是两行，前端可以按 domain 筛，也不会让人误以为是一条被改了 tier。
+    """
     entries = load_entries(cfg)
     custom_keys = _CACHE.get("custom_keys") or frozenset()
+    gate: dict = {}
+    for item in (_CACHE.get("items") or ()):
+        gk = (_key(item["canonical"]), str(item.get("domain") or "general"))
+        gate[gk] = (int(item.get("hits") or 0), int(item.get("neg") or 0))
     buckets: dict = {}
     for entry in entries:
-        key = _key(entry.canonical)
-        is_custom = key in custom_keys
-        row = buckets.get(key)
+        domain = entry.domain or "general"
+        bucket_key = (_key(entry.canonical), domain)
+        is_custom = bucket_key in custom_keys
+        row = buckets.get(bucket_key)
         if row is None:
-            buckets[key] = {
+            hits, neg = gate.get(bucket_key, (0, 0))
+            buckets[bucket_key] = {
                 "canonical": entry.canonical,
                 "aliases": [_pretty(v) for v in entry.variants],
                 "tier": entry.tier,
                 "contexts": list(entry.contexts),
                 "tag": entry.tag,
                 "prompt": entry.prompt,
+                "hotword": entry.hotword,
+                "domain": domain,
+                "hits": hits,
+                "neg": neg,
                 "rules": 1,
                 "source": "custom" if is_custom else "builtin",
             }
@@ -365,16 +439,47 @@ def snapshot(cfg=None) -> dict:
         row["contexts"] = list(dict.fromkeys([*row["contexts"], *entry.contexts]))
         row["tier"] = "auto" if "auto" in (row["tier"], entry.tier) else "guard"
         row["prompt"] = bool(row["prompt"] or entry.prompt)
+        row["hotword"] = bool(row["hotword"] or entry.hotword)
         row["rules"] += 1
         if is_custom:
             row["source"] = "custom"
+            # 撤回过的映射在展示层也必须是 guard，不能让合并把 tier 又抬回 auto
+            if gate.get(bucket_key, (0, 0))[1]:
+                row["tier"] = "guard"
+    # 已禁用的映射不在合并结果里，单独补一行出来，否则页面上看不到「已撤回」
+    for item in (_CACHE.get("items") or ()):
+        if not item.get("disabled"):
+            continue
+        bk = (_key(item["canonical"]), str(item.get("domain") or "general"))
+        if bk in buckets:
+            buckets[bk]["disabled"] = True
+            buckets[bk]["tier"] = "guard"
+            continue
+        buckets[bk] = {
+            "canonical": item["canonical"],
+            "aliases": [_pretty(v) for v in (item.get("variants") or ())],
+            "tier": "guard",
+            "contexts": list(item.get("contexts") or ()),
+            "tag": item.get("tag") or "custom",
+            "prompt": bool(item.get("prompt")),
+            "hotword": False,
+            "domain": bk[1],
+            "hits": 0,
+            "neg": int(item.get("neg") or 0),
+            "rules": 0,
+            "source": "custom",
+            "disabled": True,
+        }
     rows = []
     for row in buckets.values():
         head = row["canonical"]
         row["aliases"] = [a for a in row["aliases"]
                           if a and _key(a) != _key(head) and a != head]
+        row.setdefault("disabled", False)
         rows.append(row)
-    rows.sort(key=lambda r: (0 if r["source"] == "custom" else 1, r["canonical"].lower()))
+    rows.sort(key=lambda r: (0 if r["source"] == "custom" else 1,
+                             0 if r["domain"] != "general" else 1,
+                             r["canonical"].lower()))
     return {
         "ok": True,
         "total": len(rows),
@@ -411,14 +516,23 @@ def _dump_rows(rows) -> list:
     for row in rows:
         key = _key(row["canonical"])
         variants = [v for v in row.get("raw", []) if _key(v) != key]
-        out.append({
+        item = {
             "canonical": row["canonical"],
             "variants": variants,
             "tier": row["tier"],
             "contexts": list(row.get("contexts") or []),
             "tag": row.get("tag") or "custom",
             "prompt": bool(row.get("prompt", True)),
-        })
+            "domain": str(row.get("domain") or "general"),
+        }
+        # 晋升闸的两个计数只在非零时写盘：user.json 是给人看的，没跑过就不占行
+        if int(row.get("hits") or 0) > 0:
+            item["hits"] = int(row["hits"])
+        if int(row.get("neg") or 0) > 0:
+            item["neg"] = int(row["neg"])
+        if row.get("disabled"):
+            item["disabled"] = True
+        out.append(item)
     return out
 
 
@@ -439,21 +553,30 @@ def _write_user_doc(meta, rows) -> Path:
 
 
 def upsert(payload: dict, cfg=None) -> dict:
-    """新增或更新一条用户词条，写入 config/glossary/user.json。"""
+    """新增或更新一条用户词条，写入 config/glossary/user.json。
+
+    匹配键是 (归一写法, domain)：同名但不同行业的词条各自独立，互不覆盖。
+    合并已有条目时保留 hits / neg 计数，且已晋升到 auto 的不会被写回语句降级
+    —— 降级只能走 revoke，撤销是用户的显式动作。
+    """
     row = _norm_item(payload, "auto", "custom", True, USER_FILE_NAME)
     if not row:
         raise ValueError("canonical 不能为空，或 variant 中的正则无法编译")
     with _LOCK:
         doc = _load_user_doc()
         rows = doc["rows"]
-        key = _key(row["canonical"])
+        key = (_key(row["canonical"]), str(row.get("domain") or "general"))
         hit = False
         for idx, cur in enumerate(rows):
-            if _key(cur["canonical"]) == key:
+            if (_key(cur["canonical"]), str(cur.get("domain") or "general")) == key:
                 row["raw"] = list(dict.fromkeys([*cur.get("raw", []), *row.get("raw", [])]))
                 row["variants"] = tuple(dict.fromkeys([*cur["variants"], *row["variants"]]))
                 row["contexts"] = tuple(dict.fromkeys(
                     [*cur.get("contexts", ()), *row.get("contexts", ())]))
+                row["hits"] = int(cur.get("hits") or 0)
+                row["neg"] = int(cur.get("neg") or 0)
+                if cur.get("tier") == "auto" and row["tier"] != "auto":
+                    row["tier"] = "auto"
                 rows[idx] = row
                 hit = True
                 break
@@ -465,6 +588,7 @@ def upsert(payload: dict, cfg=None) -> dict:
         "ok": True,
         "updated": hit,
         "canonical": row["canonical"],
+        "domain": row.get("domain") or "general",
         "tier": row["tier"],
         "variants": list(row["variants"]),
         "file": str(path),
@@ -472,15 +596,124 @@ def upsert(payload: dict, cfg=None) -> dict:
     }
 
 
-def remove(canonical: str, cfg=None) -> dict:
-    """删除 user.json 中的自定义词条；内置词条不可删。"""
-    key = _key(canonical)
-    if not key:
-        raise ValueError("canonical 不能为空")
+def tally(detail, domain: str = "", cfg=None) -> dict:
+    """晋升闸计数：把本次固化命中的次数累加到对应用户词条上。
+
+    规则：guard 级累计命中达到 PROMOTE_HITS 且没有负分，升 auto；
+    撤销走 revoke，不在本函数处理。计数不能放在 apply_segments 里 ——
+    那是纯函数、不落盘，调一次 dry_run 就会把账目污染。
+
+    detail 是 apply_segments 返回的 stats["detail"]，每项含 find / replace / count。
+    只统计 user.json 里的条目：内置条目的 tier 是代码资产，不该被运行时改。
+    """
+    counts: dict = {}
+    for item in (detail or []):
+        if not isinstance(item, dict):
+            continue
+        canonical = str(item.get("replace") or "").strip()
+        try:
+            n = int(item.get("count") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if not canonical or n <= 0:
+            continue
+        counts[_key(canonical)] = counts.get(_key(canonical), 0) + n
+    if not counts:
+        return {"ok": True, "updated": 0, "promoted": []}
+    want = str(domain or "").strip().lower()
     with _LOCK:
         doc = _load_user_doc()
         rows = doc["rows"]
-        kept = [r for r in rows if _key(r["canonical"]) != key]
+        changed = 0
+        promoted: list = []
+        for row in rows:
+            if row.get("disabled"):
+                continue
+            if _key(row["canonical"]) not in counts:
+                continue
+            own = str(row.get("domain") or "general").lower()
+            if want and own not in ("general", want):
+                continue
+            row["hits"] = int(row.get("hits") or 0) + counts[_key(row["canonical"])]
+            if (row.get("tier") != "auto" and row["hits"] >= PROMOTE_HITS
+                    and not int(row.get("neg") or 0)):
+                row["tier"] = "auto"
+                promoted.append(row["canonical"])
+            changed += 1
+        if not changed:
+            return {"ok": True, "updated": 0, "promoted": []}
+        _write_user_doc(doc["meta"], rows)
+    reload(cfg)
+    return {"ok": True, "updated": changed, "promoted": promoted}
+
+
+def revoke(canonical: str, domain: str = "", cfg=None) -> dict:
+    """撤销一条固化：降回 guard 并记一次负分，负分满 DROP_NEG 直接删词条。
+
+    这是自动写回的前置条件（先有撤销入口，再开自动写回），顺序不能颠倒。
+    内置词条不可撤销：它们没有写回记录，用户看到的「已固化」里出现内置词
+    属于表本身就有的映射，删掉会让通用映射一起失效。
+    """
+    key = _key(canonical)
+    if not key:
+        raise ValueError("canonical 不能为空")
+    want = str(domain or "").strip().lower()
+    with _LOCK:
+        doc = _load_user_doc()
+        rows = doc["rows"]
+        target = None
+        for idx, cur in enumerate(rows):
+            if _key(cur["canonical"]) != key:
+                continue
+            own = str(cur.get("domain") or "general").lower()
+            if want and own != want:
+                continue
+            target = idx
+            break
+        if target is None:
+            from app.core.glossary import ALL_BUILTIN_ENTRIES
+            builtin = any(_key(e.canonical) == key for e in ALL_BUILTIN_ENTRIES)
+            return {"ok": False, "revoked": False,
+                    "reason": "内置词条不可撤销" if builtin else "未找到该自定义词条"}
+        row = rows[target]
+        own_domain = str(row.get("domain") or "general")
+        row["neg"] = int(row.get("neg") or 0) + 1
+        row["hits"] = 0
+        row["tier"] = "guard"
+        dropped = row["neg"] >= DROP_NEG
+        if dropped:
+            # 内置表里有同名同域规则时不能删行：删了内置那条 auto 会接着改写，
+            # 用户撤回两次等于白撤。改成禁用标记，合并时整条映射摘掉。
+            from app.core.glossary import ALL_BUILTIN_ENTRIES
+            has_builtin = any(_key(e.canonical) == key
+                              and (e.domain or "general") == own_domain
+                              for e in ALL_BUILTIN_ENTRIES)
+            if has_builtin:
+                row["disabled"] = True
+            else:
+                rows.pop(target)
+        _write_user_doc(doc["meta"], rows)
+    reload(cfg)
+    return {"ok": True, "revoked": True, "canonical": canonical,
+            "dropped": dropped, "neg": int(row.get("neg") or 0),
+            "tier": "dropped" if dropped else "guard"}
+
+
+def remove(canonical: str, domain: str = "", cfg=None) -> dict:
+    """删除 user.json 中的自定义词条；内置词条不可删。
+
+    domain 留空表示把该写法的所有行业条目一并删掉（老调用方的行为）。
+    """
+    key = _key(canonical)
+    if not key:
+        raise ValueError("canonical 不能为空")
+    want = str(domain or "").strip().lower()
+    with _LOCK:
+        doc = _load_user_doc()
+        rows = doc["rows"]
+        kept = [r for r in rows
+                if not (_key(r["canonical"]) == key
+                        and (not want or str(r.get("domain") or "general").lower() == want))]
         if len(kept) == len(rows):
             from app.core.glossary import DEFAULT_ENTRIES
             builtin = any(_key(e.canonical) == key for e in DEFAULT_ENTRIES)

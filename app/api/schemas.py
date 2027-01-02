@@ -40,6 +40,8 @@ class OptionsIn(BaseModel):
     model_id: str = ""
     # 千问专用：是否启用强制对齐（影响时间轴粒度与耗时）
     align: bool = True
+    # 术语表行业归属：留空＝自动判定（目录映射 → 标题关键词 → general）
+    domain: str = ""
 
 
 class JobCreateIn(BaseModel):
@@ -251,6 +253,8 @@ class GlossaryEntryIn(BaseModel):
     contexts: list[str] = Field(default_factory=list)
     tag: str = "custom"
     prompt: bool = True
+    # 行业归属：缺省 general（所有任务都参与）
+    domain: str = "general"
 
 
 class GlossaryEntryResult(BaseModel):
@@ -264,6 +268,12 @@ class GlossaryEntryResult(BaseModel):
     file: str = ""
     total: int = 0
     reason: str = ""
+    # 行业表与撤销结果：撤销是自动写回的前置动作，返回体要能看清降到哪一级
+    domain: str = ""
+    revoked: bool = False
+    dropped: bool = False
+    neg: int = 0
+    disabled: bool = False
 
 
 # ── 英文原形校准（精校附带清单）────────────────────────

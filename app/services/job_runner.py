@@ -419,13 +419,33 @@ class JobRunner:
             return prompt
         return f"{hint}{prompt}"
 
-    def _glossary_hotwords(self, job: Job) -> str:
+    def _domain_of(self, job: Job) -> tuple:
+        """判定本次任务用哪张行业表，返回 (domain, 依据)。
+
+        只判一次、全流程复用：热词、回吐剔除、两轮固化必须用同一张表，否则
+        热词里送进去的词在收尾阶段改不到，用户看到的就是「有时灵有时不灵」。
+        优先级见 glossary.resolve_domain：手选 > 目录映射 > 标题打分 > general。
+        """
+        try:
+            from app.core import glossary as gl
+
+            cfg = get_config().get("glossary") or {}
+            title = os.path.splitext(os.path.basename(job.source_path or ""))[0]
+            return gl.resolve_domain(job.source_path, title,
+                                     getattr(job.options, "domain", ""), cfg)
+        except Exception as e:              # noqa: BLE001 - 判定失败退回通用表
+            _log.warning("术语行业表判定已跳过：%s", e)
+            return "general", "fallback"
+
+    def _glossary_hotwords(self, job: Job, domain: str = "") -> str:
         """qwen3 走的术语通道：热词串，不是自由提示词。
 
         set_ask 的提示词会被 ASR 当作「接着写下去」的前文，术语表连带引导语
         一起被念进正文；set_hotwords 只做解码偏置，不进正文。预算按热词通道
         单独给（默认 120 条 / 1500 字符），比 whisper 的 224 token 窗口宽松一个
         数量级，这里仍留硬上限防止极端词表把 ASR 拖慢。
+        domain 决定并入哪张行业增量表：general 表永远参与，选错行业最多多带
+        几十条不相关词，不会改错字（收尾固化只按 variants 匹配）。
         """
         try:
             from app.core import glossary as gl
@@ -434,7 +454,7 @@ class JobRunner:
             if not cfg.get("enabled", True) or not cfg.get("prompt_autofill", True):
                 return ""
             return gl.hotword_terms(
-                gl.entries_from_config(cfg),
+                gl.entries_from_config(cfg, domain),
                 limit=int(cfg.get("hotword_limit", gl.HOTWORD_LIMIT) or gl.HOTWORD_LIMIT),
                 max_chars=int(cfg.get("hotword_max_chars",
                                       gl.HOTWORD_MAX_CHARS) or gl.HOTWORD_MAX_CHARS))
@@ -516,13 +536,17 @@ class JobRunner:
             # 念进正文；这类模型改用 set_hotwords 做解码偏置。whisper 系仍是老办法
             # ——它的 prompt 不会被复述，塞词表最直接。
             qwen3 = "qwen3" in (model_name or "").lower()
+            # 行业表在推理前定一次：热词要按它取，收尾固化也要按它取
+            domain, domain_basis = self._domain_of(job)
+            if domain != "general":
+                _log.info("术语行业表：%s（依据 %s）", domain, domain_basis)
             base_prompt = self._zh_hint(job.options.initial_prompt,
                                         job.options.language)
             raw = cli.transcribe(
                 wav_path, model_name,
                 language=job.options.language,
                 prompt=base_prompt if qwen3 else self._glossary_prompt(base_prompt),
-                hotwords=self._glossary_hotwords(job) if qwen3 else "",
+                hotwords=(self._glossary_hotwords(job, domain) if qwen3 else ""),
                 aligner_filename=aligner,
                 on_slice=_on_slice,
                 on_repair=_on_repair,
@@ -648,21 +672,23 @@ class JobRunner:
         #   中文输出统一压成简体。放在术语处理之前 —— 先定字形，再定写法，
         #   后面的精校、字幕、笔记都不必再操心繁简。
         segments, text = self._zh_pass(job_id, segments, text)
+        # ★ 行业表定一次，后面三步共用：回吐剔除、固化、再固化必须与热词同一张表
+        domain, domain_basis = self._domain_of(job)
         # ★ 词表回吐剔除：后端偶尔把注入的热词串当正文吐出来（实测一次 14 段、
         #   1.54 秒、23 个术语，顺序与注入词表完全一致）。这类纯术语段不是人说的
         #   话，必须赶在固化之前剔掉——固化会把它改得更像正文，之后再判就难了。
-        segments, text = self._leak_pass(job_id, segments, text)
+        segments, text = self._leak_pass(job_id, segments, text, domain)
         # ★ 术语词典固化（形态 + 音译）：termfix 只能按本文自投票，解决不了
         #   「整篇写法都错」的情况（氛围编程 / WebCoding / Pass / Reg / RAM），
         #   所以先用内置词典做一遍确定性改写，再交给 termfix 做变体统一。
-        segments, text = self._glossary_pass(job_id, segments, text)
+        segments, text = self._glossary_pass(job_id, segments, text, False, domain)
         # ★ 术语变体自动归一（无需术语表）：中英混说时同一术语常被写成多种形态
         #   （vibe coding / vibecoding / Vibe-Coding），这里按全片自投票统一。
         #   Whisper 与 CrispASR 都从这个出口落盘，两条引擎天然共用。
-        segments, text = self._termfix_pass(job_id, segments, text)
+        segments, text = self._termfix_pass(job_id, segments, text, domain)
         # ★ 再固化一次收尾：termfix 统一过的形态再过一遍词表锁死一致性，
         #   避免归一和固化两个环节各自为政。
-        segments, text = self._glossary_pass(job_id, segments, text, final=True)
+        segments, text = self._glossary_pass(job_id, segments, text, True, domain)
         # ★ 统一分段：Job 的 text 统一按段换行，界面预览、文本精校、落盘
         #   三者共用同一份文本。旧版 text 是各段硬拼成一整块，只在上游某些
         #   路径上补了换行，导致界面和 txt 不一致。
@@ -741,18 +767,20 @@ class JobRunner:
             _log.warning("中文繁简统一已跳过（异常）：%s", e)
             return segments, text
 
-    def _leak_pass(self, job_id: str, segments: list, text: str) -> tuple:
+    def _leak_pass(self, job_id: str, segments: list, text: str,
+                   domain: str = "") -> tuple:
         """剔除被模型照抄进正文的词表串。
 
         判定口径见 glossary.strip_prompt_leak：整段／整组只剩术语与分隔符、
         命中词表至少四处，且顺序与注入词表递增一致或密度高到念不完。
         正常发言里连说几个术语（「确实会比 Chatbot 或者 CherryStudio」）原文保留。
+        domain 与热词通道保持同一张表，否则回吐检测认不出本行业刚送进去的词。
         """
         try:
             from app.core import glossary as gl
 
             cfg = get_config().get("glossary") or {}
-            entries = gl.entries_from_config(cfg)
+            entries = gl.entries_from_config(cfg, domain)
             new_segs, stats = gl.strip_prompt_leak(segments, entries)
             if stats.get("segments", 0) > 0:
                 _log.warning("词表回吐剔除：%s 段 / %s 个术语 / %s 串",
@@ -765,7 +793,7 @@ class JobRunner:
             return segments, text
 
     def _glossary_pass(self, job_id: str, segments: list, text: str,
-                       final: bool = False) -> tuple:
+                       final: bool = False, domain: str = "") -> tuple:
         """转写出口的词典固化：把已知的误识形态与中文音译改回英文原形。
 
         与 _termfix_pass 的顺序关系：本步在前。termfix 是从本文自己身上投票，
@@ -777,18 +805,28 @@ class JobRunner:
         """
         try:
             from app.core import glossary as gl
+            from app.core import glossary_store as gs
 
             cfg = get_config().get("glossary") or {}
             if not cfg.get("enabled", True):
                 return segments, text
-            entries = gl.entries_from_config(cfg)
+            entries = gl.entries_from_config(cfg, domain)
             new_segs, stats = gl.apply_segments(
                 segments, entries, force_guard=bool(cfg.get("force_guard", False)))
             stats["final"] = final
-            self._write_glossary_report(job_id, stats, entries, cfg)
+            stats["domain"] = domain
+            self._write_glossary_report(job_id, stats, entries, cfg, domain)
             if stats.get("matched", 0) > 0:
-                _log.info("词典固化：%s 处 / %s 段 / %s 个术语", stats.get("matched"),
-                          stats.get("segments"), stats.get("entries"))
+                _log.info("词典固化：%s 处 / %s 段 / %s 个术语（domain=%s）",
+                          stats.get("matched"), stats.get("segments"),
+                          stats.get("entries"), domain or "general")
+                # 晋升闸只在第一轮固化时记账：final 轮命中的是同一批已经改过的词，
+                # 再记一次等于把命中次数翻倍，两期就够升 auto 了。
+                if not final:
+                    try:
+                        gs.tally(stats.get("detail"), domain, cfg)
+                    except Exception as e:   # noqa: BLE001 - 记账失败不影响转写
+                        _log.warning("术语晋升闸计数已跳过：%s", e)
                 return new_segs, ""     # 文本由 _finish_segments 统一按段重建
         except Exception as e:          # noqa: BLE001 - 固化失败不能拖垮转写
             _log.warning("词典固化已跳过（异常）：%s", e)
@@ -796,7 +834,7 @@ class JobRunner:
 
     @staticmethod
     def _write_glossary_report(job_id: str, stats: dict, entries: list,
-                               cfg: dict) -> None:
+                               cfg: dict, domain: str = "") -> None:
         """把固化结果落盘到 data/jobs/<id>/glossary.json，供替换页回看。"""
         import json
 
@@ -811,6 +849,9 @@ class JobRunner:
                 "entries": stats.get("entries", 0),
                 "force_guard": bool(stats.get("force_guard")),
                 "final": bool(stats.get("final")),
+                # 本次用了哪张行业表、一共多少条词条：选错行业时用户能当场看出来
+                "domain": domain or "general",
+                "entries_in_play": len(entries),
                 "suggested_prompt": _gl.prompt_terms(entries),
                 "prompt_terms": [e.canonical for e in entries if e.prompt],
                 # 实际送进 qwen3 热词通道的词序（与 _glossary_hotwords 同一口径）
@@ -825,7 +866,8 @@ class JobRunner:
         except Exception as e:          # noqa: BLE001
             _log.warning("词典固化报告写入失败：%s", e)
 
-    def _termfix_pass(self, job_id: str, segments: list, text: str) -> tuple:
+    def _termfix_pass(self, job_id: str, segments: list, text: str,
+                      domain: str = "") -> tuple:
         """转写出口的术语归一：全片自投票，不依赖任何外部术语表。
 
         只自动改写两类低风险变体（连写/分隔差异 merge、驼峰品牌写法 brand）；
@@ -848,7 +890,7 @@ class JobRunner:
                 gl_cfg = get_config().get("glossary") or {}
                 if gl_cfg.get("enabled", True):
                     protect = sorted({*protect,
-                                      *gl.protect_keys(gl.entries_from_config(gl_cfg))})
+                                      *gl.protect_keys(gl.entries_from_config(gl_cfg, domain))})
             except Exception:                  # noqa: BLE001 - 词表不可用则只用配置
                 pass
             plan = tf.build_plan(

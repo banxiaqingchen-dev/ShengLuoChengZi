@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core import formats as fmt
+from app.core import glossary as GL
 from app.core import glossary_store as GS
 from app.core import latinfix as LF
 from app.core import polish_prompt as PP
@@ -102,6 +103,27 @@ class LatinFixService:
         if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
             return None
         return data
+
+    def _domain_of(self, job) -> str:
+        """本任务用的行业表，判定口径与转写阶段完全一致。
+
+        写回的词条必须落在任务实际用的那张表里，否则下次同一个任务固化时
+        读的是另一张表，写回去的东西等于没用。
+        """
+        try:
+            from app.infra.config_store import get_config
+            cfg = get_config().get("glossary") or {}
+        except Exception:
+            cfg = {}
+        try:
+            dom, _basis = GL.resolve_domain(
+                str(getattr(job, "source_path", "") or ""),
+                str(getattr(job, "title", "") or ""),
+                str(getattr(getattr(job, "options", None), "domain", "") or ""),
+                cfg)
+            return dom or "general"
+        except Exception:
+            return "general"
 
     def _refresh(self, candidates: list[dict], text: str) -> list[dict]:
         """按当前精校稿重算次数与上下文；已经改掉的（次数为 0）就不再列为待选。
@@ -245,13 +267,26 @@ class LatinFixService:
 
         gloss = []
         if also_glossary:
+            dom = self._domain_of(job)
             for row in norm:
+                # case 类改写实测是负收益：attention 9 对 Attention 4，把句首大写
+                # 改回小写。这类映射写进词表，下次会把本来正确的写法改错，不写。
+                if str(row.get("kind") or "").lower() == "case":
+                    gloss.append({"find": row["find"], "replace": row["replace"],
+                                  "updated": False, "skipped": "case"})
+                    continue
                 try:
+                    # tier 默认 guard：写回只是「下次遇到这个错形优先改」，
+                    # 累计命中两次且没被撤回才由 tally 升 auto。
                     got = GS.upsert({"canonical": row["replace"],
                                      "variants": [row["find"]],
+                                     "tier": "guard",
+                                     "domain": dom,
                                      "tag": "latinfix", "prompt": True})
                     gloss.append({"find": row["find"], "replace": row["replace"],
-                                  "updated": bool(got.get("updated"))})
+                                  "updated": bool(got.get("updated")),
+                                  "domain": got.get("domain") or dom,
+                                  "tier": got.get("tier") or "guard"})
                 except (ValueError, OSError) as e:
                     log.warning("词表写入失败 %s：%s", row["find"], e)
 

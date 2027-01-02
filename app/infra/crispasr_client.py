@@ -44,6 +44,23 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 
+def _hotword_boost() -> float:
+    """热词偏置强度。返回 0 表示不显式传，交给后端默认值（2.0）。
+
+    这个值原先只存在于后端默认形参里，产品侧从没传过，等于不可调。提成配置项
+    `config.glossary.hotword_boost` 是为了能调，不代表已经调过：boost 大于 2.0
+    的收益与代价都还没实测（本机命令行会话打开 qwen3 必崩在 Vulkan 初始化，
+    得在产品进程内跑 hw_hotword_bench.py）。所以缺省仍是 0。
+    """
+    try:
+        cfg = get_config().get("glossary") or {}
+        raw = cfg.get("hotword_boost", 0.0) if isinstance(cfg, dict) else 0.0
+        val = float(raw)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+    return val if val > 0 else 0.0
+
+
 def _set_hotwords(sess, hotwords: str) -> None:
     """把术语表按「上下文偏置」送进后端，而不是塞进自由提示词。
 
@@ -54,8 +71,18 @@ def _set_hotwords(sess, hotwords: str) -> None:
     """
     if not hotwords:
         return
+    boost = _hotword_boost()
     try:
-        sess.set_hotwords(hotwords)
+        if boost > 0:
+            sess.set_hotwords(hotwords, boost=boost)
+        else:
+            sess.set_hotwords(hotwords)
+    except TypeError:
+        # 老后端的热词接口没有 boost 形参：退回不带强度调用，别让整趟转写失败
+        try:
+            sess.set_hotwords(hotwords)
+        except Exception:  # noqa: BLE001
+            _log.debug("后端不支持 set_hotwords，术语偏置跳过", exc_info=True)
     except Exception:  # noqa: BLE001 老后端没有热词接口
         _log.debug("后端不支持 set_hotwords，术语偏置跳过", exc_info=True)
 

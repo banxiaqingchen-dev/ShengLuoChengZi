@@ -39,6 +39,8 @@ export interface TranscribeOptions {
   model_id: string
   /** 千问专用：是否启用强制对齐（影响时间轴粒度与耗时） */
   align?: boolean
+  /** 术语行业表；空串表示按源目录或标题自动判定 */
+  domain?: string
 }
 
 /** 任务状态。分片转写会在 converting 与 inferring 之间往复，不要假设单调推进。 */
@@ -274,6 +276,24 @@ export interface GlossaryTerm {
   /** 该术语由几条规则组成（内置按变体拆条） */
   rules: number
   source: 'builtin' | 'custom'
+  /** 行业归属：general 所有任务都参与，其余为对应行业增量表 */
+  domain: string
+  /** 晋升闸：累计命中次数（达 2 且没被撤回则升 auto） */
+  hits: number
+  /** 撤回次数（1 次降 guard，2 次整条映射禁用） */
+  neg: number
+  /** 已被撤回两次而禁用：合并时整条映射摘掉，内置同名规则一起不生效 */
+  disabled?: boolean
+  /** 是否参与 qwen3 解码热词通道 */
+  hotword?: boolean
+}
+
+/** 可选行业表（id 为空串表示自动判定） */
+export interface GlossaryDomainOption {
+  id: string
+  label: string
+  /** 该行业表自带的词条数 */
+  entries: number
 }
 
 export interface GlossaryDict {
@@ -298,6 +318,8 @@ export interface GlossaryEntryIn {
   contexts?: string[]
   tag?: string
   prompt?: boolean
+  /** 行业归属，缺省 general */
+  domain?: string
 }
 
 export interface GlossaryEntryResult {
@@ -310,6 +332,12 @@ export interface GlossaryEntryResult {
   file?: string
   total?: number
   reason?: string
+  /** 撤销结果：降级还是禁用 */
+  domain?: string
+  revoked?: boolean
+  dropped?: boolean
+  neg?: number
+  disabled?: boolean
 }
 
 export interface Ruleset {
@@ -456,6 +484,8 @@ export interface EngineInfo {
   loaded_model?: string | null
   /** 仅 crispasr：已装进内存的模型文件名。选模型即预加载，换过的模型会累积 */
   loaded_models?: string[]
+  /** 仅 crispasr：进程正在转写。loaded_models 已清空但它还在跑时，按钮不能写「启动服务」 */
+  working?: boolean
   port?: number
   /** 仅 whisper：在跑且当前默认引擎就是它。判「启动/停止服务」用它，
    * running 只说明端口能连，上次运行遗留的进程同样算 running */

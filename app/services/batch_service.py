@@ -53,6 +53,7 @@ ITEM_RETRYABLE = ("failed", "skipped", "cancelled")
 OPTION_KEYS = (
     "language", "translate", "model_id", "initial_prompt", "vad",
     "audio_stream_index", "beam_size", "temperature", "keep_audio", "align",
+    "domain",
 )
 
 
@@ -102,6 +103,8 @@ def default_options() -> dict[str, Any]:
         "temperature": 0.0,
         "keep_audio": False,
         "align": True,
+        # 行业表：留空＝每个任务各自按目录与标题自动判定
+        "domain": "",
     }
 
 
@@ -388,6 +391,7 @@ class BatchService:
         opts["align"] = bool(opts.get("align"))
         opts["initial_prompt"] = str(opts.get("initial_prompt") or "")
         opts["model_id"] = str(opts.get("model_id") or "")
+        opts["domain"] = str(opts.get("domain") or "")
         try:
             opts["audio_stream_index"] = int(opts.get("audio_stream_index") or 0)
         except (TypeError, ValueError):
@@ -815,6 +819,7 @@ class BatchService:
             temperature=float(o.get("temperature") or 0.0),
             keep_audio=bool(o.get("keep_audio")),
             align=bool(o.get("align")),
+            domain=str(o.get("domain") or ""),
         )
 
     @staticmethod

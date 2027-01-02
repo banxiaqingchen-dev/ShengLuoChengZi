@@ -13,7 +13,7 @@ import { t } from '@/i18n'
 import { computed, onMounted, ref, watch } from 'vue'
 
 import { api, ApiError } from '@/api/client'
-import type { JobStatus, UploadResult } from '@/api/types'
+import type { GlossaryDomainOption, JobStatus, UploadResult } from '@/api/types'
 import WsButton from '@/components/WsButton.vue'
 import TranscribeEngineCard from '@/components/TranscribeEngineCard.vue'
 import TranscribeParamsCard from '@/components/TranscribeParamsCard.vue'
@@ -207,6 +207,16 @@ function humanSize(bytes: number): string {
 // 转写参数记住上次选择。音轨索引跟具体文件绑定，不持久化
 const translate = persistedRef('translate-en', false)
 const keepAudio = persistedRef('keep-audio', false)
+/** 行业表：空串＝按源目录与标题自动判定 */
+const glossaryDomain = persistedRef('glossary-domain', '')
+const domainOptions = ref<GlossaryDomainOption[]>([])
+async function loadDomainOptions() {
+  try {
+    domainOptions.value = await api.glossaryDomains()
+  } catch {
+    domainOptions.value = []
+  }
+}
 const vad = persistedRef('vad', true)
 /** 千问专用：是否启用强制对齐，关闭后时间轴变粗但明显更快 */
 const align = persistedRef('align-enabled', true)
@@ -245,6 +255,7 @@ async function start() {
         translate: translate.value,
         audio_stream_index: streamIdx.value,
         keep_audio: keepAudio.value,
+        domain: glossaryDomain.value,
         vad: vad.value,
         initial_prompt: termPrompt.value.trim().slice(0, TERM_PROMPT_MAX),
         temperature: 0,
@@ -300,6 +311,7 @@ async function revealFiles() {
 onMounted(() => {
   void job.sync()
   void loadInstalled()
+  void loadDomainOptions()
   // pywebview 的 js_api 注入时机不确定：立即查一次，监听 ready 事件，再兜底延时一次
   detectNativePicker()
   window.addEventListener('pywebviewready', detectNativePicker)
@@ -366,6 +378,8 @@ onMounted(() => {
           v-model:vad="vad"
           v-model:align="align"
           v-model:keep-audio="keepAudio"
+          v-model:domain="glossaryDomain"
+          :domains="domainOptions"
           :stream-options="streamOptions"
           :is-qwen="isQwen"
           id-prefix="tr"

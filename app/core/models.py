@@ -73,6 +73,9 @@ class TranscribeOptions:
     # 千问专用：是否启用强制对齐（把 30 秒 chunk 细化成 1~4 秒的字幕段）。
     # 关闭可省 30~45% 时间，代价是时间轴退回约 30 秒粒度，仅够通读、不适合作字幕。
     align: bool = True
+    # 术语表行业归属：留空表示自动判定（目录映射 → 标题关键词 → general）。
+    # 用户手选优先于自动判定，选错时 general 表仍然参与，不会全表失效。
+    domain: str = ""
 
 
 @dataclass

@@ -6,6 +6,8 @@
  * 底部的动作按钮由调用方通过 #actions 插槽塞进来，
  * 转写页放「开始转写 / 停止」，批量任务页放「开始 / 跳过当前 / 取消整批」。
  */
+import { computed } from 'vue'
+
 import { t } from '@/i18n'
 import WsCard from './WsCard.vue'
 import WsField from './WsField.vue'
@@ -13,8 +15,9 @@ import WsSelect from './WsSelect.vue'
 import WsSwitch from './WsSwitch.vue'
 
 type Option = { value: string | number; label: string }
+type DomainOption = { id: string; label: string; entries: number }
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     /** 卡片右上角提示；批量任务页传「整批共用同一套参数。」 */
     hint?: string
@@ -24,12 +27,15 @@ withDefaults(
     isQwen?: boolean
     /** id 前缀，避免同页出现两套相同 id */
     idPrefix?: string
+    /** 行业表选项：只有一项时不显示这个字段 */
+    domains?: DomainOption[]
   }>(),
   {
     hint: '多数情况保持默认即可。',
     streamOptions: () => [],
     isQwen: false,
     idPrefix: 'tr',
+    domains: () => [],
   },
 )
 
@@ -38,6 +44,15 @@ const translate = defineModel<boolean>('translate', { required: true })
 const vad = defineModel<boolean>('vad', { required: true })
 const align = defineModel<boolean>('align', { required: true })
 const keepAudio = defineModel<boolean>('keepAudio', { required: true })
+/** 行业表：空串＝按源目录与标题自动判定 */
+const domain = defineModel<string>('domain', { default: '' })
+
+const domainSelectOptions = computed<Option[]>(() =>
+  props.domains.map((d) => ({
+    value: d.id,
+    label: d.id ? `${d.label}（+${d.entries} 条）` : d.label,
+  })),
+)
 </script>
 
 <template>
@@ -90,6 +105,18 @@ const keepAudio = defineModel<boolean>('keepAudio', { required: true })
           </p>
         </div>
       </div>
+
+      <!-- 行业表：选了就只多带该行业的错形，general 始终参与 -->
+      <WsField v-if="domainSelectOptions.length > 1" :label="t('术语行业表')" :html-for="`${idPrefix}-domain`">
+        <WsSelect :id="`${idPrefix}-domain`" v-model="domain" :options="domainSelectOptions" />
+        <p class="mt-1 text-meta leading-relaxed text-ink-3">
+          {{
+            t(
+              '默认自动判定（按源目录与标题选）；选错只是多带几十条不相关术语，通用表始终生效，不会把正确写法改坏。',
+            )
+          }}
+        </p>
+      </WsField>
 
       <slot name="extra" />
     </div>

@@ -12,6 +12,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from app.api import schemas
+from app.core import glossary
 from app.core import glossary_store as store
 from app.infra.config_store import get_config
 
@@ -57,6 +58,12 @@ async def glossary_sources() -> list:
     return store.list_sources()
 
 
+@router.get("/domains")
+async def glossary_domains() -> list:
+    """可选行业表清单（第一项是「自动判定」，值为空串）。"""
+    return glossary.domain_options()
+
+
 @router.post("/entries", response_model=schemas.GlossaryEntryResult)
 async def glossary_upsert(inp: schemas.GlossaryEntryIn) -> schemas.GlossaryEntryResult:
     """新增 / 更新一条词条（写入 config/glossary/user.json，立即生效）。"""
@@ -67,6 +74,7 @@ async def glossary_upsert(inp: schemas.GlossaryEntryIn) -> schemas.GlossaryEntry
         "contexts": inp.contexts,
         "tag": inp.tag,
         "prompt": inp.prompt,
+        "domain": inp.domain,
     }
     try:
         result = store.upsert(payload, _cfg())
@@ -75,11 +83,28 @@ async def glossary_upsert(inp: schemas.GlossaryEntryIn) -> schemas.GlossaryEntry
     return schemas.GlossaryEntryResult(**result)
 
 
-@router.delete("/entries", response_model=schemas.GlossaryEntryResult)
-async def glossary_remove(canonical: str) -> schemas.GlossaryEntryResult:
-    """删除一条自定义词条；内置词条不允许删。"""
+@router.post("/revoke", response_model=schemas.GlossaryEntryResult)
+async def glossary_revoke(canonical: str, domain: str = "") -> schemas.GlossaryEntryResult:
+    """撤销一条已固化的术语：降回 guard 并记一次负分，满两次删词条。
+
+    这是自动写回的前置条件 —— 先有能撤回的入口，才谈自动写。顺序不能颠倒。
+    内置词条不可撤销：它们本来就没有写回记录，撤掉会让通用映射一起失效。
+    """
     try:
-        result = store.remove(canonical, _cfg())
+        result = store.revoke(canonical, domain, _cfg())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return schemas.GlossaryEntryResult(**result)
+
+
+@router.delete("/entries", response_model=schemas.GlossaryEntryResult)
+async def glossary_remove(canonical: str, domain: str = "") -> schemas.GlossaryEntryResult:
+    """删除一条自定义词条；内置词条不允许删。
+
+    domain 留空＝删掉该写法的所有行业条目，带上就只删该行业那条。
+    """
+    try:
+        result = store.remove(canonical, domain, _cfg())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return schemas.GlossaryEntryResult(**result)

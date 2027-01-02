@@ -15,6 +15,7 @@ import type {
   GlossaryDict,
   GlossaryPlan,
   GlossarySample,
+  GlossaryTerm,
   InterviewHits,
   InterviewLibrary,
   InterviewResult,
@@ -183,6 +184,42 @@ const glDictHint = computed(() => {
   if (!d) return ''
   return t('词表 {p1} 条术语（内置 {p2} 条规则 / 自定义 {p3} 条）', { p1: d.total, p2: d.builtin, p3: d.custom })
 })
+
+// 写回词表的自定义映射：给出单条撤回入口。
+// 顺序不能反 —— 先有能撤回的口子，才谈自动写回，否则写错了只能手改 json。
+const glDictOpen = ref(false)
+const glRevokeBusy = ref('')
+const glCustomRows = computed<GlossaryTerm[]>(() => {
+  const rows = (glDict.value?.entries ?? []).filter((e) => e.source === 'custom')
+  // 已停用的排前面，让人一眼看到哪条不再生效
+  return rows.slice().sort((a, b) => (Number(Boolean(b.disabled)) - Number(Boolean(a.disabled))))
+})
+const glRowKey = (row: GlossaryTerm) => `${row.canonical}|${row.domain}`
+
+/** 撤回一条写回：第一次降为待确认，第二次整条停用 */
+async function revokeGlossaryTerm(row: GlossaryTerm) {
+  if (glRevokeBusy.value) return
+  glRevokeBusy.value = glRowKey(row)
+  try {
+    const res = await api.glossaryRevoke(row.canonical, row.domain)
+    if (!res.revoked) {
+      toast.error(res.reason || t('撤回失败'))
+    } else if (res.disabled) {
+      toast.warning(t('「{p1}」已停用：这条映射不再自动改写', { p1: row.canonical }))
+    } else {
+      toast.success(
+        t('已撤回「{p1}」：降为待确认，要有上下文证据才改；再撤回一次彻底停用', {
+          p1: row.canonical,
+        }),
+      )
+    }
+    await Promise.all([loadGlossaryDict(), loadGlossary()])
+  } catch (e) {
+    toast.error(e instanceof ApiError ? e.message : t('撤回失败'))
+  } finally {
+    glRevokeBusy.value = ''
+  }
+}
 
 // ── 全文查找（浏览器式：关键词 + 命中计数 + 上下跳转 + 高亮）──
 // 用 v-html 渲染高亮，故先按命中位置切原文、再逐段转义，转义实体不会被误命中
@@ -2214,6 +2251,73 @@ onUnmounted(() => ivStopPoll())
                   </div>
                   <p class="mt-1 text-meta text-ink-3">
                     {{ t('写进词表的术语下次转写按标准写法输出。') }}
+                  </p>
+                </div>
+
+                <!-- 已写回词表的自定义映射：可单条撤回 -->
+                <div v-if="glCustomRows.length" class="mt-3 rounded-md bg-subtle px-3 py-2">
+                  <button
+                    type="button"
+                    class="text-meta text-accent transition-colors hover:underline"
+                    @click="glDictOpen = !glDictOpen"
+                  >
+                    {{
+                      glDictOpen
+                        ? t('收起已写回词条（{p1}）', { p1: glCustomRows.length })
+                        : t('查看已写回词条（{p1}）', { p1: glCustomRows.length })
+                    }}
+                  </button>
+                  <div v-if="glDictOpen" class="mt-2 max-h-[200px] space-y-1 overflow-auto">
+                    <div
+                      v-for="row in glCustomRows"
+                      :key="glRowKey(row)"
+                      class="flex flex-wrap items-center gap-2 text-meta"
+                    >
+                      <span class="text-ink-1">{{ row.canonical }}</span>
+                      <span class="text-ink-3">{{ row.aliases.join(' / ') || '—' }}</span>
+                      <span class="rounded-md bg-hover px-2 py-1 text-ink-3">{{ row.domain }}</span>
+                      <span
+                        class="rounded-md px-2 py-1"
+                        :class="
+                          row.tier === 'auto' ? 'bg-accent-soft text-accent' : 'bg-hover text-ink-3'
+                        "
+                        :title="
+                          row.tier === 'auto'
+                            ? t('累计命中够了，不用上下文证据也会改')
+                            : t('要有上下文证据才改，误改风险低')
+                        "
+                      >
+                        {{ row.tier === 'auto' ? t('自动改写') : t('待确认') }}
+                      </span>
+                      <span class="text-ink-3" :title="t('累计命中次数')">×{{ row.hits }}</span>
+                      <span v-if="row.neg" class="text-danger">
+                        {{ t('已撤 {p1}', { p1: row.neg }) }}
+                      </span>
+                      <span v-if="row.disabled" class="rounded-md bg-hover px-2 py-1 text-ink-3">
+                        {{ t('已停用') }}
+                      </span>
+                      <button
+                        v-else
+                        type="button"
+                        class="h-6 rounded-md px-2 text-meta text-danger transition-colors hover:bg-hover disabled:opacity-50"
+                        :disabled="Boolean(glRevokeBusy)"
+                        :title="
+                          t('撤回后这条映射降为待确认（要有上下文证据才改），再撤回一次彻底停用')
+                        "
+                        @click="revokeGlossaryTerm(row)"
+                      >
+                        {{
+                          glRevokeBusy === glRowKey(row) ? t('撤回中…') : t('撤回')
+                        }}
+                      </button>
+                    </div>
+                  </div>
+                  <p class="mt-1 text-meta text-ink-3">
+                    {{
+                      t(
+                        '内置条目不能撤回：它们是代码里的固定规则，撤掉会让通用映射一起失效。',
+                      )
+                    }}
                   </p>
                 </div>
 
