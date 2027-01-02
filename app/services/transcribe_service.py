@@ -121,6 +121,18 @@ class TranscribeService:
         except Exception:  # noqa: BLE001 探索期：JobStore 演进可能抛差异
             return []
 
+    def list_job_refs(self):
+        """列出全部任务的只读引用，不深拷贝 segments。
+
+        任务列表接口只读 id / 文件名 / 状态 / 时长 / 产物标记。走 list_jobs 等于把
+        十几万个段落对象整份复制一遍（实测 49 个任务 1.9~2.2 秒），每次进页面都白等。
+        调用方严禁修改返回值。
+        """
+        try:
+            return list(self._store.refs())
+        except Exception:  # noqa: BLE001 探索期：JobStore 演进可能抛差异
+            return []
+
     # ── 单任务清理 / 索引重载（免重启） ─────────────────
     def delete_job(self, job_id: str, remove_files: bool = True) -> dict:
         """删除单个任务：内存索引 + 落盘目录。

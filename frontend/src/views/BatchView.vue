@@ -505,12 +505,14 @@ function itemEndClock(it: BatchItem): string {
 
 // ── 任务列表滚动定位 ────────────────────────────────────
 /**
- * 列表跟着进度走：正在转写就滚到那一行，否则滚到最后一条已完成的；
- * 整批都停了（没有在跑、也没有排队）回顶部。
+ * 列表跟着进度走：正在转写就滚到那一行；没在跑但还没收尾（暂停、中断、
+ * 手动取消、部分完成）就停到最后一条已完成的；整批跑完或还没开始时回顶部。
  * follow 由用户滚动位置决定：手动往上翻历史时不再被拉回底部。
  */
 const listBox = ref<HTMLElement | null>(null)
 let follow = true
+/** 上一次已经定位过的收尾态；同一批次里计数来回变不重复拉扯列表 */
+let settledKey = ''
 
 function onListScroll() {
   const box = listBox.value
@@ -518,38 +520,60 @@ function onListScroll() {
   follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 80
 }
 
-function scrollListToProgress() {
-  const box = listBox.value
-  const rows = sortedItems.value
-  if (!box || !rows.length) return
-  const c = store.counts
-  const live = c.running > 0 || c.queued > 0 || store.status === 'running' || store.status === 'waiting'
-  if (!live) {
-    box.scrollTop = 0
-    follow = true
-    return
-  }
-  if (!follow) return
-  const cur = store.current
-  let target = cur ? rows.find((x) => x.idx === cur.idx) : undefined
-  if (!target) {
-    const doneRows = rows.filter((x) => x.status === 'done')
-    target = doneRows[doneRows.length - 1]
-  }
-  if (!target) return
-  const el = box.querySelector<HTMLElement>(`tr[data-idx="${target.idx}"]`)
+/** 行不在视野里就把它挪到中间；已在视野里不动，避免每次轮询都重排滚动 */
+function scrollRowIntoCenter(box: HTMLElement, el: HTMLElement | null | undefined) {
   if (!el) return
   const boxRect = box.getBoundingClientRect()
   const rowRect = el.getBoundingClientRect()
-  // 已经在视野里就不动，避免每次轮询都重排一次滚动
   if (rowRect.top >= boxRect.top && rowRect.bottom <= boxRect.bottom) return
   const next = box.scrollTop + (rowRect.top - boxRect.top) - box.clientHeight / 2 + rowRect.height / 2
   box.scrollTop = Math.max(0, next)
 }
 
+function scrollListToProgress() {
+  const box = listBox.value
+  const rows = sortedItems.value
+  if (!box || !rows.length) return
+  const c = store.counts
+  const status = store.status || ''
+  const live = c.running > 0 || c.queued > 0 || status === 'running' || status === 'waiting'
+  const lastDone = () => {
+    const doneRows = rows.filter((x) => x.status === 'done')
+    return doneRows[doneRows.length - 1]
+  }
+  const rowEl = (idx: number) => box.querySelector<HTMLElement>(`tr[data-idx="${idx}"]`)
+
+  if (live) {
+    if (!follow) return
+    const cur = store.current
+    const target = (cur ? rows.find((x) => x.idx === cur.idx) : undefined) ?? lastDone()
+    if (!target) return
+    scrollRowIntoCenter(box, rowEl(target.idx))
+    return
+  }
+
+  // 没在跑也没排队。只有「全跑完」和「还没开始」该回顶部；暂停 / 中断 / 取消 /
+  // 部分完成都要停在最后完成那一行，否则用户点完暂停看到的是列表顶端。
+  if (!status || status === 'pending' || status === 'done') {
+    settledKey = ''
+    box.scrollTop = 0
+    follow = true
+    return
+  }
+  const key = `${store.batchId}|${status}|${c.done}|${rows.length}`
+  if (key === settledKey) return
+  settledKey = key
+  const target = lastDone()
+  if (!target) return
+  scrollRowIntoCenter(box, rowEl(target.idx))
+  follow = true
+}
+
 watch(
   () =>
     [
+      store.batchId,
+      store.status,
       store.counts.done,
       store.counts.failed,
       store.counts.cancelled,

@@ -239,7 +239,13 @@ class NoteService:
 
     # ── 任务与配置 ──────────────────────────────────────
     def _job(self, job_id: str):
-        job = self._store.get(job_id)
+        """只取任务引用，不深拷贝。
+
+        八处调用点都只判断存在、读 source_path 与段落，没人改返回值。走 get() 每次
+        复制整份 segments（实测三千多段的任务 42 毫秒），任务列表要逐个探测笔记产物，
+        49 个任务就白等两秒，故改用 peek。
+        """
+        job = self._store.peek(job_id)
         if not job:
             raise NoteError(f"任务不存在：{job_id}", "not_found")
         return job

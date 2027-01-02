@@ -33,7 +33,7 @@ def _rules(inp: schemas.RulesIn) -> list[dict]:
 async def list_jobs() -> list[schemas.JobListItem]:
     """已完成任务列表（替换页的任务下拉）。"""
     items = []
-    for job in deps.transcribe().list_jobs():
+    for job in deps.transcribe().list_job_refs():
         if getattr(job, "status", None) is None:
             continue
         if getattr(job.status, "value", "") != "done" or not getattr(job, "artifacts", None):

@@ -66,6 +66,19 @@ async def _lifespan(_: FastAPI):
     except Exception as e:  # noqa: BLE001
         _log.warning("内置模型同步失败：%s", e)
 
+    # 任务仓库预热：data/jobs 下全部 job.json 的首次解析落在第一个请求上时，
+    # 界面就是「点进文本精校先干等一会」。实测 49 个任务、15.5 万段、100 MB，
+    # 解析约 1.6 秒。这里在启动阶段后台跑掉，界面就绪时列表能直接返回。
+    def _warm_job_store() -> None:
+        try:
+            from app.infra.job_store import get_job_store
+
+            get_job_store()
+        except Exception as e:  # noqa: BLE001
+            _log.warning("任务仓库预热失败：%s", e)
+
+    threading.Thread(target=_warm_job_store, daemon=True).start()
+
     # 必备模型（VAD）自动补齐 + GPU 能力预热。
     # ★ 预热很重要：/api/engines 的 gpu_status() 首次会启动 whisper-server --help
     #   探测 Vulkan 设备（实测约 1.5 秒）。若留到请求路径上执行，会阻塞事件循环，

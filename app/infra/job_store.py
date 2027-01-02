@@ -122,6 +122,16 @@ class JobStore:
                 jobs = [j for j in jobs if not j.is_terminal]
             return copy.deepcopy(jobs)
 
+    def refs(self) -> list[Job]:
+        """返回所有 Job 的只读引用列表，不做深拷贝。
+
+        列表类接口只读 id / 文件名 / 状态 / 时长 / 产物标记，不需要整份 segments。
+        实测 49 个任务、15.5 万段时 deepcopy 一次 1.9~2.2 秒，而浅引用不足 1 毫秒。
+        与 peek 同一条纪律：调用方严禁修改返回值，要改一律走 set_segments 等写入口。
+        """
+        with self._lock:
+            return list(self._jobs.values())
+
     def count(self) -> int:
         with self._lock:
             return len(self._jobs)

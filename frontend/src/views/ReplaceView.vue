@@ -53,8 +53,16 @@ const toast = useToast()
 
 const MODES: RuleMode[] = ['普通', '正则', '全词', '大小写']
 
-/** 缓存任务列表，切页回来直接有下拉项 */
-const CACHE = cacheGet<{ jobs?: JobListItem[]; jobId?: string }>('replace') ?? {}
+/**
+ * 缓存任务列表与上次看的正文，切页回来下拉项和全文都在，不用从零等一遍。
+ * 正文只缓存一份（当前任务），体积就是一篇转写稿，留着比每次重拉划算。
+ */
+const CACHE = cacheGet<{
+  jobs?: JobListItem[]
+  jobId?: string
+  text?: string
+  textJobId?: string
+}>('replace') ?? {}
 
 const jobs = ref<JobListItem[]>(CACHE.jobs ?? [])
 const jobId = ref(CACHE.jobId ?? '')
@@ -434,6 +442,13 @@ async function loadJobs() {
   }
 }
 
+/**
+ * 切换/恢复当前任务。
+ *
+ * 切页回来时当前任务没变，先把上次的正文摆上去，同时安静地重拉一次磁盘版本：
+ * 正文没被别处改过就换成新的，改过（精校、撤销、替换动作都会重写正文）就以后端为准。
+ * 只有真正换了任务才显示加载态。
+ */
 async function selectJob(id: string) {
   jobId.value = id
   CACHE.jobId = id
@@ -442,12 +457,22 @@ async function selectJob(id: string) {
   previewStat.value = ''
   previewCount.value = 0
   previewIdx.value = 0
-  loadingText.value = true
+  const cached = CACHE.textJobId === id && typeof CACHE.text === 'string' ? CACHE.text : ''
+  if (cached) {
+    text.value = cached
+    loadingText.value = false
+  } else {
+    loadingText.value = true
+  }
   try {
-    text.value = (await api.replaceText(id)).text
+    const fresh = (await api.replaceText(id)).text
+    // 用户没在本地动过正文（后端动作会直接改写 text）才替换，避免覆盖刚拿到的结果
+    if (!cached || text.value === cached) text.value = fresh
   } catch (e) {
-    text.value = ''
-    toast.error(e instanceof ApiError ? e.message : t('读取全文失败'))
+    if (!cached) {
+      text.value = ''
+      toast.error(e instanceof ApiError ? e.message : t('读取全文失败'))
+    }
   } finally {
     loadingText.value = false
   }
@@ -458,6 +483,15 @@ async function selectJob(id: string) {
   // 精校时已顺带抽过候选，这里直接读落盘结果，不重算
   void loadLatinFix(false)
 }
+
+// 正文只要变了就更新缓存：替换、撤销、精校回写都会直接赋 text，
+// 一处 watch 兜住全部入口，切页回来看到的永远是最近一版。
+watch(text, (v) => {
+  if (!jobId.value) return
+  CACHE.text = v
+  CACHE.textJobId = jobId.value
+  cacheSet('replace', CACHE)
+})
 
 /** 读词表统计（自定义条目数、来源文件） */
 async function loadGlossaryDict() {
@@ -1743,10 +1777,12 @@ watch(
 )
 
 onMounted(async () => {
+  // 只有任务列表决定下面各块显示什么，需要先拉；其余都不依赖它，一起发出去，
+  // 别串成一条长链，否则切页回来等于把整页重新等一遍。
+  void loadNoteConfig()
+  void ivLoadLibrary()
   await loadJobs()
-  await loadNoteConfig()
-  if (jobId.value) await noteStore.hydrate(jobId.value)
-  await ivLoadLibrary()
+  if (jobId.value) void noteStore.hydrate(jobId.value)
 })
 
 // 轮询是本页私有的，离开页面必须停，避免后台一直发请求
