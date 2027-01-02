@@ -100,6 +100,15 @@ class JobStore:
         j = self._jobs.get(job_id)
         return bool(j is not None and getattr(j, "cancel_flag", False))
 
+    def peek(self, job_id: str) -> Optional[Job]:
+        """只读引用，不深拷贝、不加锁。
+
+        取全文、术语归一预览、词典预览这类接口只读 segments 与状态，走 get()
+        等于每次白拷一份几 MB 的对象（三千多段的任务实测六十到九十毫秒）。
+        调用方严禁修改返回值，要改一律走 set_segments 等写入口。
+        """
+        return self._jobs.get(job_id)
+
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
             j = self._jobs.get(job_id)

@@ -624,6 +624,10 @@ def apply_segments(segments: list, entries: Optional[Iterable[GlossaryEntry]] = 
 
     auto_bucket: dict = {}
     guard_bucket: dict = {}
+    # 第三只桶只记「按证据就够改」的那批，和 force_guard 无关。
+    # 替换页要同时显示「全量候选」和「当前档位真能改多少」，两遍全文扫描太贵，
+    # 一遍扫下来顺手把两个口径都记了。
+    strict_bucket: dict = {}
     out: list = []
     texts = [_text_of(s) for s in segments]
     prev_tail = ""
@@ -647,18 +651,19 @@ def apply_segments(segments: list, entries: Optional[Iterable[GlossaryEntry]] = 
             found = m.group(0)
             if found == entry.canonical:
                 return found
-            allowed = entry.tier == TIER_AUTO
-            if not allowed and (force_guard or entry.key in seen
-                                or _near_context(_window, m.start() + _offset,
-                                                 m.end() + _offset, entry)):
-                allowed = True
+            allowed_strict = entry.tier == TIER_AUTO or entry.key in seen or _near_context(
+                _window, m.start() + _offset, m.end() + _offset, entry)
+            allowed = allowed_strict or force_guard
             slot = _bump(auto_bucket if allowed else guard_bucket, entry, found, allowed)
+            strict_slot = _bump(strict_bucket, entry, found, True) if allowed_strict else None
             if not allowed:
                 return found
             # 「rag 拉格」「RAG RAG」这类同一术语相邻重复：合并成一处
             gap = text[last["end"]:m.start()]
             if last["canon"] == entry.canonical and _DUP_GAP_RE.match(gap):
                 slot["count"] -= 1              # 计为重复合并，不算一处改写
+                if strict_slot is not None:
+                    strict_slot["count"] -= 1   # 两个口径同步减，否则档位数字会虚高
                 last["end"] = m.end()
                 return "" if not dry_run else found
             if dry_run:
@@ -698,6 +703,9 @@ def apply_segments(segments: list, entries: Optional[Iterable[GlossaryEntry]] = 
     stats["prompt_chars"] = pv["chars"]
     if dry_run:
         stats["plan_count"] = sum(v["count"] for v in auto_bucket.values())
+        # 不管 force_guard 传的是什么，「按证据就够改」的处数都在这里，
+        # 调用方拿它当「当前档位真能改多少」，不必再扫一遍全文
+        stats["plan_count_strict"] = sum(v["count"] for v in strict_bucket.values())
     return out, stats
 
 

@@ -103,7 +103,8 @@ class InterviewService:
 
     # ── 任务与配置 ───────────────────────────────────────
     def _job(self, job_id: str):
-        job = self._store.get(job_id)
+        # 只读引用：提炼结果写产物文件，不回写 Job
+        job = self._store.peek(job_id)
         if not job:
             raise InterviewError(f"任务不存在：{job_id}", "not_found")
         return job
@@ -272,23 +273,13 @@ class InterviewService:
         except Exception:      # noqa: BLE001 精校服务不可用就退回原转写
             log.warning("精校服务不可用，面试按原转写处理: %s", job_id)
             return {}
-        out: dict[int, str] = {}
-        offset = 0
-        for _ in range(20):    # 单任务最多翻 20 页（2 万段），足够覆盖 155 分钟课程
-            try:
-                page = svc.rows(job_id, offset=offset, limit=1000)
-            except Exception:  # noqa: BLE001
-                return out
-            items = page.get("rows") or []
-            for item in items:
-                pid = _int(item.get("pid"))
-                text = str(item.get("after") or "").strip()
-                if pid and text:
-                    out[pid] = text
-            offset += len(items)
-            if not items or offset >= _int(page.get("total")):
-                break
-        return out
+        # 一次取全量。原来按 1000 段翻页：每页都重新解析整份精校报告（1~2 MB），
+        # 还逐行算句子 diff，五千段要翻四页，进页面白等一百多毫秒。
+        try:
+            return svc.after_texts(job_id)
+        except Exception:      # noqa: BLE001
+            log.warning("精校正文读取失败，面试按原转写处理: %s", job_id)
+            return {}
 
     # ── 命中预览 ─────────────────────────────────────────
     def scan(self, job_id: str, source: str = "original", before: Optional[int] = None,

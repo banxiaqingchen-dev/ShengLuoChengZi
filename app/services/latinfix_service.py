@@ -17,7 +17,6 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from app.core import formats as fmt
 from app.core import glossary as GL
 from app.core import glossary_store as GS
 from app.core import latinfix as LF
@@ -28,7 +27,7 @@ from app.i18n import t
 from app.infra.job_store import JobStore, get_job_store
 from app.services.polish_service import (
     LATIN_CAND_FILE, POLISH_DIRNAME, PREFIX as POLISH_PREFIX,
-    get_polish_service, level_text,
+    get_polish_service,
 )
 
 __all__ = ["LatinFixError", "LatinFixService", "get_latinfix_service"]
@@ -52,6 +51,9 @@ class LatinFixService:
 
     def __init__(self) -> None:
         self._store: JobStore = get_job_store()
+        # 精校稿缓存的形状是 {任务ID: ((mtime_ns, size), data)}。精校稿 0.9~1.5 MB，
+        # 进一次页面 plan / scan / apply 各读一遍，每遍都要解析二十多毫秒。
+        self._polished_cache: dict[str, tuple] = {}
 
     # ── 路径 ────────────────────────────────────────────
     def _dir(self, job_id: str) -> Path:
@@ -93,15 +95,29 @@ class LatinFixService:
 
     # ── 读取 ────────────────────────────────────────────
     def _load_job(self, job_id: str):
-        job = self._store.get(job_id)
+        # 只读引用：本服务的改动全落在产物文件上，不回写 Job 对象
+        job = self._store.peek(job_id)
         if not job:
             raise LatinFixError(t("任务不存在"), 404)
         return job
 
     def _load_polished(self, job) -> Optional[dict]:
-        data = self._read(self._polish_path(job))
-        if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
+        """按 (mtime, size) 缓存精校稿。返回的是缓存本体，调用方只读。"""
+        path = self._polish_path(job)
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._polished_cache.pop(job.id, None)
             return None
+        hit = self._polished_cache.get(job.id)
+        if hit and hit[0] == sig:
+            return hit[1]
+        data = self._read(path)
+        if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
+            self._polished_cache.pop(job.id, None)
+            return None
+        self._polished_cache[job.id] = (sig, data)
         return data
 
     def _domain_of(self, job) -> str:
@@ -344,29 +360,12 @@ class LatinFixService:
 
     # ── 写盘 ────────────────────────────────────────────
     def _write_polished(self, job, segs: list[Segment], level: str) -> None:
-        """重写精校稿：json 正文 + 全部格式 + 阅读版 md，和精校 _write 用同一套约定。"""
-        svc = get_polish_service()
-        out_dir = self._dir(job.id)
-        base = self._base(job)
-        seg_dicts = [s.__dict__ for s in segs]
-        text = "\n".join(s.text for s in segs if s.text)
-        header = t("本结果由 LLM 精校（{level}档）所得，原始转写见同目录未加前缀的文件",
-                   level=level_text(level))
-        cache = {"json": {"text": text, "segments": seg_dicts},
-                 "text": text, "segments": seg_dicts}
-        try:
-            fmt.build_all_formats(cache, base, str(out_dir), header)
-        except Exception as e:  # noqa: BLE001 格式重建失败不该吞掉正文
-            log.warning("精校版格式重建失败 job=%s：%s", job.id, e)
-        try:
-            md = out_dir / f"{base}.md"
-            md.write_text(svc._build_md([(i + 1, s.text) for i, s in enumerate(segs)],
-                                        level_text(level),
-                                        os.path.splitext(base)[0].replace(POLISH_PREFIX, "").strip()
-                                        or job.id),
-                          encoding="utf-8")
-        except OSError:
-            log.warning("精校版 Markdown 重写失败 job=%s", job.id, exc_info=True)
+        """重写精校稿：交给 PolishService 统一落盘。
+
+        校准改的是精校正文，报告里的 rows 也得跟着换，否则面试素材读到的
+        还是校准前的稿子。这一套在 PolishService.write_segments 里一次做完。
+        """
+        get_polish_service().write_segments(job.id, segs, level=level, note="latinfix")
 
     def _write_original(self, job, picks: list[dict]) -> dict:
         """把同一批替换写到原转写段落。不存 segments_original 快照，故不可撤销。"""

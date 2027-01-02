@@ -10,7 +10,7 @@
  *   页面切换会卸载组件，状态留在组件里就会看着像任务被中断。
  */
 import { t } from '@/i18n'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { api, ApiError } from '@/api/client'
 import type { BatchItem, GlossaryDomainOption } from '@/api/types'
@@ -401,7 +401,18 @@ const currentLine = computed(() => {
   const pct = Math.round(Math.min(100, Math.max(0, cur.percent)))
   const head = [`#${cur.no ?? cur.idx}`, it?.name || '', `${t('转写中')} ${pct}%`].filter(Boolean).join(' · ')
   const detail = (cur.detail || '').trim()
-  return detail && detail !== t('转写中') ? `${head}（${detail}）` : head
+  const line = detail && detail !== t('转写中') ? `${head}（${detail}）` : head
+  // 工序时间：开始时间取该项真实开工时刻；结束时间按「已跑 + 剩余」推算，没预估就不给，避免编数
+  const bits: string[] = []
+  const startedAt = it?.started_at ?? null
+  if (startedAt) bits.push(t('开始时间 {p1}', { p1: fmtWall(startedAt) }))
+  const eta = Number.isFinite(cur.eta) ? Math.max(0, Math.round(cur.eta)) : null
+  const elapsed = Number.isFinite(cur.elapsed) ? Math.max(0, cur.elapsed) : 0
+  if (eta != null) {
+    if (startedAt) bits.push(t('预计结束 {p1}', { p1: fmtWall(startedAt + elapsed + eta) }))
+    bits.push(`${t('预计剩余')} ${fmtDur(eta)}`)
+  }
+  return bits.length ? `${line}，${bits.join('，')}` : line
 })
 
 const summary = computed(() => {
@@ -440,6 +451,26 @@ function fmtDur(sec: number | null | undefined): string {
   return h ? `${h}:${mm}:${ss}` : `${m}:${ss}`
 }
 
+/**
+ * 真实时刻：同一天只显示时分秒，跨天补月日；没开工/没结束给「—」。
+ * 与转写页 formatWall 同一口径，别在两处用不同的写法描述同一件事。
+ */
+function fmtWall(ts: number | null | undefined): string {
+  if (ts == null || !Number.isFinite(ts) || ts <= 0) return '—'
+  const d = new Date(ts * 1000)
+  const now = new Date()
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  const hms = [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':')
+  if (sameDay) return hms
+  const md = [d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-')
+  return `${md} ${hms}`
+}
+
 function itemPercent(it: BatchItem): string {
   if (it.status === 'done') return '100%'
   if (it.status === 'running') {
@@ -461,6 +492,75 @@ function itemElapsed(it: BatchItem): string {
   }
   return '—'
 }
+
+/** 该项真实开工时刻，与「已耗时」并排放，方便对时间轴 */
+function itemStartClock(it: BatchItem): string {
+  return fmtWall(it.started_at)
+}
+
+/** 该项真实结束时刻；还在跑或没跑过给「—」 */
+function itemEndClock(it: BatchItem): string {
+  return fmtWall(it.finished_at)
+}
+
+// ── 任务列表滚动定位 ────────────────────────────────────
+/**
+ * 列表跟着进度走：正在转写就滚到那一行，否则滚到最后一条已完成的；
+ * 整批都停了（没有在跑、也没有排队）回顶部。
+ * follow 由用户滚动位置决定：手动往上翻历史时不再被拉回底部。
+ */
+const listBox = ref<HTMLElement | null>(null)
+let follow = true
+
+function onListScroll() {
+  const box = listBox.value
+  if (!box) return
+  follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 80
+}
+
+function scrollListToProgress() {
+  const box = listBox.value
+  const rows = sortedItems.value
+  if (!box || !rows.length) return
+  const c = store.counts
+  const live = c.running > 0 || c.queued > 0 || store.status === 'running' || store.status === 'waiting'
+  if (!live) {
+    box.scrollTop = 0
+    follow = true
+    return
+  }
+  if (!follow) return
+  const cur = store.current
+  let target = cur ? rows.find((x) => x.idx === cur.idx) : undefined
+  if (!target) {
+    const doneRows = rows.filter((x) => x.status === 'done')
+    target = doneRows[doneRows.length - 1]
+  }
+  if (!target) return
+  const el = box.querySelector<HTMLElement>(`tr[data-idx="${target.idx}"]`)
+  if (!el) return
+  const boxRect = box.getBoundingClientRect()
+  const rowRect = el.getBoundingClientRect()
+  // 已经在视野里就不动，避免每次轮询都重排一次滚动
+  if (rowRect.top >= boxRect.top && rowRect.bottom <= boxRect.bottom) return
+  const next = box.scrollTop + (rowRect.top - boxRect.top) - box.clientHeight / 2 + rowRect.height / 2
+  box.scrollTop = Math.max(0, next)
+}
+
+watch(
+  () =>
+    [
+      store.counts.done,
+      store.counts.failed,
+      store.counts.cancelled,
+      store.counts.skipped,
+      store.counts.running,
+      store.counts.queued,
+      store.current?.idx ?? -1,
+      sortedItems.value.length,
+    ].join('|'),
+  () => nextTick(scrollListToProgress),
+)
 
 function dotCls(status: string): string {
   if (status === 'done') return 'text-success'
@@ -686,21 +786,23 @@ onBeforeUnmount(() => {
             :text="t('还没有任务')"
             :hint="t('左侧添加文件、创建批次后开始')"
           />
-          <div v-else class="max-h-[440px] overflow-auto">
+          <div v-else ref="listBox" class="max-h-[440px] overflow-auto" @scroll.passive="onListScroll()">
             <!-- 列宽在 colgroup 里锁死。table-fixed 下若靠 th 的 w-* 分配，
                  运行态文案一变长（转写中、复用缓存、两位以上时长）就会把相邻列挤过去，
                  表现为正在转写那一行与其它行对不齐、文字压到隔壁列。 -->
-            <table class="w-full min-w-[780px] table-fixed text-meta">
+            <table class="w-full min-w-[1000px] table-fixed text-meta">
               <!-- 列宽用百分比不用 px：英文表头（Duration / Elapsed）比中文长，写死宽度会被 nowrap 挤出去 -->
               <colgroup>
                 <col style="width: 5%">
-                <col style="width: 24%">
+                <col style="width: 17%">
+                <col style="width: 7%">
                 <col style="width: 8%">
-                <col style="width: 9%">
+                <col style="width: 10%">
+                <col style="width: 7%">
+                <col style="width: 8%">
+                <col style="width: 12%">
+                <col style="width: 12%">
                 <col style="width: 14%">
-                <col style="width: 9%">
-                <col style="width: 9%">
-                <col style="width: 22%">
               </colgroup>
               <thead class="sticky top-0 z-10 bg-surface text-left text-ink-3">
                 <tr class="border-b border-line">
@@ -711,11 +813,13 @@ onBeforeUnmount(() => {
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('状态') }}</th>
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('进度') }}</th>
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('已耗时') }}</th>
+                  <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('开始时间') }}</th>
+                  <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('结束时间') }}</th>
                   <th class="whitespace-nowrap py-1.5 pl-2 pr-2 text-left font-medium">{{ t('操作') }}</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="it in sortedItems" :key="it.idx" class="border-t border-line align-middle">
+                <tr v-for="it in sortedItems" :key="it.idx" :data-idx="it.idx" class="border-t border-line align-middle">
                   <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-3 tabular-nums">{{ it.no }}</td>
                   <td class="min-w-0 py-1.5 pl-2 pr-2">
                     <span class="block truncate text-ink-1" :title="it.source_path">{{ it.name }}</span>
@@ -728,6 +832,8 @@ onBeforeUnmount(() => {
                   </td>
                   <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-2 tabular-nums">{{ itemPercent(it) }}</td>
                   <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-2 tabular-nums">{{ itemElapsed(it) }}</td>
+                  <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-2 tabular-nums">{{ itemStartClock(it) }}</td>
+                  <td class="whitespace-nowrap py-1.5 pl-2 pr-2 text-ink-2 tabular-nums">{{ itemEndClock(it) }}</td>
                   <td class="overflow-hidden whitespace-nowrap py-1.5 pl-2 pr-2">
                     <div class="flex flex-nowrap items-center justify-start gap-3 -ml-px">
                       <WsButton v-if="it.status==='done'" size="sm" variant="ghost" class="!px-0" @click="reveal(it)">{{ t('结果') }}</WsButton>

@@ -98,6 +98,9 @@ REPORT_FILE = "polish_report.json"
 # 英文原形校准候选（合并方案 A 的副产品）：精校时顺手抽出的清单落在精校版目录里，
 # 与精校稿同生同灭；apply / undo 的后备快照也放这个目录。
 LATIN_CAND_FILE = "latinfix.json"
+# 替换链（文本替换 / 术语归一 / 术语固化）改精校稿前的原样快照，与精校同生同灭；
+# 只存第一次，撤销一次就回到最初，口径与 Job.segments_original 一致。
+SWAP_UNDO_FILE = "polish_swap_undo.json"
 
 # 状态落盘字段：正文与 rows 不进来，它们以目录里的成品与 report 为准
 STATE_FIELDS = ("status", "percent", "step", "error", "level", "dry_run",
@@ -170,6 +173,10 @@ class PolishService:
         self._store = store or get_job_store()
         self._state: dict[str, dict] = {}
         self._rows: dict[str, list] = {}
+        # 精校报告解析缓存：{job_id: ((mtime_ns, size), data)}。
+        # 报告动辄 1~2 MB，解析一次三十毫秒上下；面试素材取精校文本要分页读四遍，
+        # 英文原形校准也要读一遍，没有这层缓存等于同一个文件反复解压四遍。
+        self._report_cache: dict[str, tuple] = {}
         self._lock = threading.Lock()
         self._queue: list[str] = []
         self._pending: dict[str, dict] = {}
@@ -179,7 +186,9 @@ class PolishService:
 
     # ── 任务与配置 ──────────────────────────────────────
     def _job(self, job_id: str):
-        job = self._store.get(job_id)
+        # 只读引用：精校服务的所有写回都走 set_segments 等 store 写入口，
+        # 这里拿副本等于每次进页面白拷一份几 MB 的 Job。
+        job = self._store.peek(job_id)
         if not job:
             raise PolishError(t("任务不存在：{job_id}", job_id=job_id), "not_found")
         return job
@@ -882,12 +891,48 @@ class PolishService:
         return found
 
     def _report(self, job_id: str) -> dict:
+        """读精校报告，按 (mtime, size) 缓存解析结果。
+
+        报告是 1~2 MB 的 JSON，解析一次三十毫秒；翻页读对照表、取精校正文、
+        校准读段落都走这里，缓存按文件签名失效，重跑精校换文件后自然重读。
+        返回的是缓存本体，调用方只读；要改动请先 copy。
+        """
         path = self._dir(job_id) / REPORT_FILE
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._report_cache.pop(job_id, None)
+            return {}
+        hit = self._report_cache.get(job_id)
+        if hit and hit[0] == sig:
+            return hit[1]
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        self._report_cache[job_id] = (sig, data)
+        return data
+
+    def after_texts(self, job_id: str) -> dict[int, str]:
+        """pid → 精校后正文。一次拿全量，供面试素材与英文校准取精校文本。
+
+        原来调用方走 rows() 分页：每页都重新解析整份报告，还逐行算句子 diff，
+        五千段要翻四页，进页面白等一百多毫秒，且算出来的 diff 根本没人用。
+        """
+        out: dict[int, str] = {}
+        rows = self._rows.get(job_id) or []
+        if not rows:
+            rows = self._report(job_id).get("rows") or []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            pid = _pid_of(r.get("pid"))
+            text = str(r.get("after") or "").strip()
+            if pid and text:
+                out[pid] = text
+        return out
 
     def status(self, job_id: str) -> dict:
         self._restore(job_id)
@@ -977,7 +1022,8 @@ class PolishService:
 
     def report(self, job_id: str) -> dict:
         self._job(job_id)
-        data = self._report(job_id)
+        # 复制一份再摘 rows：_report 现在返回缓存本体，就地 pop 会把缓存改成没有 rows 的版本
+        data = dict(self._report(job_id))
         if not data:
             return {"ok": False, "job_id": job_id, "message": t("还没有精校报告")}
         data.pop("rows", None)
@@ -1007,6 +1053,211 @@ class PolishService:
                 "position": self._queue_position(job_id) if st.get("status") == "queued" else 0,
             })
         return {"ok": True, "tasks": out}
+
+    # ── 精校稿段落的读写（供替换链同步）─────────────────
+    def _polish_base(self, job) -> str:
+        stem = os.path.splitext(os.path.basename(
+            str(getattr(job, "source_path", "") or "")))[0][:40]
+        return PREFIX + (stem or "transcript")
+
+    def _polish_json(self, job) -> Path:
+        """精校稿真身是 verbose.json：{base}.json 只有正文段落，没有时间轴。"""
+        d = self._dir(job.id)
+        base = self._polish_base(job)
+        for name in (f"{base}.verbose.json", f"{base}.verbose_json", f"{base}.json"):
+            p = d / name
+            if p.exists():
+                return p
+        return d / f"{base}.verbose.json"
+
+    def polished_segments(self, job_id: str) -> Optional[dict]:
+        """取精校稿段落：{"base", "level", "segments"}；没有精校稿返回 None。
+
+        段序与 Job.segments 一一对应（精校按 pid 逐段改写，段数不变），
+        替换链据此把同一批改动落到精校正文上。
+        """
+        if not self.has_polish(job_id):
+            return None
+        job = self._store.peek(job_id)
+        if job is None:
+            return None
+        segs = self._read_polish_segs(self._polish_json(job))
+        if not segs:
+            # 旧产物没有 verbose.json：退回报告里的精校正文，时间轴按序号对齐原文
+            orig = list(getattr(job, "segments", None) or [])
+            for i, row in enumerate((self._report(job_id) or {}).get("rows") or []):
+                if not isinstance(row, dict):
+                    continue
+                base = orig[i] if i < len(orig) else None
+                segs.append(Segment(
+                    start=float(getattr(base, "start", 0.0) or 0.0),
+                    end=float(getattr(base, "end", 0.0) or 0.0),
+                    text=str(row.get("after") or ""),
+                    speaker=getattr(base, "speaker", None),
+                    confidence=getattr(base, "confidence", None)))
+        if not segs:
+            return None
+        report = self._report(job_id) or {}
+        level = str(report.get("level") or (self._state.get(job_id) or {}).get("level")
+                    or PP.DEFAULT_LEVEL)
+        return {"base": self._polish_base(job), "level": level, "segments": segs}
+
+    @staticmethod
+    def _read_polish_segs(path: Path) -> list:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        rows = data.get("segments") if isinstance(data, dict) else None
+        out = []
+        for raw in rows or []:
+            if not isinstance(raw, dict):
+                continue
+            out.append(Segment(start=float(raw.get("start") or 0.0),
+                               end=float(raw.get("end") or 0.0),
+                               text=str(raw.get("text") or ""),
+                               speaker=raw.get("speaker"),
+                               confidence=raw.get("confidence")))
+        return out
+
+    def write_segments(self, job_id: str, segments, level: str = "",
+                       note: str = "") -> dict:
+        """把精校稿整体换成新段落，重建全部格式，报告里的精校正文一起跟着改。
+
+        替换链改完原文后调这里：精校版与面试素材读的是同一份 rows，
+        不同步就会出现「原文改了、精校版和素材还是旧的」。
+        """
+        job = self._store.peek(job_id)
+        out_dir = self._dir(job_id)
+        if job is None or not segments or not out_dir.is_dir():
+            return {}
+        base = self._polish_base(job)
+        report = self._report(job_id) or {}
+        lv = level or str(report.get("level") or PP.DEFAULT_LEVEL)
+        segs = []
+        for s in segments:
+            if isinstance(s, Segment):
+                segs.append(s)
+                continue
+            segs.append(Segment(start=float(getattr(s, "start", 0.0) or 0.0),
+                                end=float(getattr(s, "end", 0.0) or 0.0),
+                                text=str(getattr(s, "text", "") or ""),
+                                speaker=getattr(s, "speaker", None),
+                                confidence=getattr(s, "confidence", None)))
+        seg_dicts = [s.__dict__ for s in segs]
+        text = "\n".join(s.text for s in segs if s.text)
+        header = t("本结果由 LLM 精校（{level}档）所得，原始转写见同目录未加前缀的文件",
+                   level=level_text(lv))
+        cache = {"json": {"text": text, "segments": seg_dicts},
+                 "text": text, "segments": seg_dicts}
+        files = 0
+        try:
+            files = fmt.build_all_formats(cache, base, str(out_dir), header)
+        except Exception as e:  # noqa: BLE001 格式重建失败不该吞掉正文
+            log.warning("精校版格式重建失败 job=%s：%s", job_id, e, exc_info=True)
+        try:
+            (out_dir / f"{base}.md").write_text(
+                self._build_md([(i + 1, s.text) for i, s in enumerate(segs)],
+                               level_text(lv),
+                               os.path.splitext(base)[0].replace(PREFIX, "").strip() or job_id),
+                encoding="utf-8")
+        except OSError:
+            log.warning("精校版 Markdown 重写失败 job=%s", job_id, exc_info=True)
+        changed = self._sync_report(job_id, segs, note=note)
+        return {"files": files, "chars": sum(len(s.text) for s in segs),
+                "segments": len(segs), "changed": changed}
+
+    def _sync_report(self, job_id: str, segs: list, note: str = "") -> int:
+        """报告 rows.after 跟着新段落走，字数与改动段数同步重算。
+
+        面试素材走 after_texts 读的就是这份 rows，不更新等于精校版改了、
+        素材还是旧的。字数口径与 _write 一致：逐段 len 相加，不算换行。
+        """
+        path = self._dir(job_id) / REPORT_FILE
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        rows = report.get("rows") if isinstance(report, dict) else None
+        if not isinstance(rows, list):
+            return 0
+        by_pid = {i + 1: s.text for i, s in enumerate(segs)}
+        changed = 0
+        chars = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            new = by_pid.get(_pid_of(row.get("pid")))
+            if new is None:
+                continue
+            row["after"] = new
+            chars += len(new)
+            if str(row.get("before") or "").strip() != new.strip():
+                changed += 1
+        before = int(report.get("chars_before") or 0)
+        report.update({"chars_after": chars,
+                       "ratio": round(chars / before, 4) if before else 0.0,
+                       "changed_count": changed, "swapped_at": time.time()})
+        if note:
+            report["swapped_by"] = note
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("精校报告同步失败 job=%s", job_id, exc_info=True)
+            return 0
+        self._report_cache.pop(job_id, None)
+        return changed
+
+    def snapshot_for_swap(self, job_id: str, segments) -> bool:
+        """替换链第一次改精校稿前留原样快照，撤销时用它回滚。只存第一次。"""
+        path = self._dir(job_id) / SWAP_UNDO_FILE
+        if path.exists():
+            return False
+        payload = {"job_id": job_id, "created_at": time.time(),
+                   "level": str((self._report(job_id) or {}).get("level") or ""),
+                   "segments": [s.__dict__ for s in segments]}
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("精校快照写入失败 job=%s", job_id, exc_info=True)
+            return False
+        return True
+
+    def restore_swap(self, job_id: str) -> int:
+        """撤销替换链对精校稿的改动，返回恢复的段数；没有快照返回 0。"""
+        path = self._dir(job_id) / SWAP_UNDO_FILE
+        if not path.exists():
+            return 0
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        segs = []
+        for raw in (data.get("segments") or []) if isinstance(data, dict) else []:
+            if not isinstance(raw, dict):
+                continue
+            segs.append(Segment(start=float(raw.get("start") or 0.0),
+                                end=float(raw.get("end") or 0.0),
+                                text=str(raw.get("text") or ""),
+                                speaker=raw.get("speaker"),
+                                confidence=raw.get("confidence")))
+        if not segs:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return 0
+        self.write_segments(job_id, segs, level=str(data.get("level") or ""),
+                            note="replace-undo")
+        try:
+            path.unlink()
+        except OSError:
+            log.warning("精校快照清理失败 job=%s", job_id, exc_info=True)
+        return len(segs)
 
     def has_polish(self, job_id: str) -> bool:
         """只认带前缀的成品：试跑留下的 polish_state.json 不算有精校版。"""

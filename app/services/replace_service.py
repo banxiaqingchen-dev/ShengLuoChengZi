@@ -58,11 +58,27 @@ def _loose_pattern(needle: str) -> Optional[re.Pattern]:
 
 
 
+def _stat_of(stats, *names) -> int:
+    """取改写函数的统计值：词典与归一给 dict，文本替换给 ReplacePreview 对象。"""
+    if isinstance(stats, dict):
+        for name in names:
+            if stats.get(name) is not None:
+                return int(stats.get(name) or 0)
+        return 0
+    for name in names:
+        value = getattr(stats, name, None)
+        if value is not None:
+            return int(value or 0)
+    return 0
+
+
 class ReplaceService:
     """文本精校服务。进程内单例（与 JobStore 同生命周期）。"""
 
     def __init__(self, store: Optional[JobStore] = None) -> None:
         self._store = store or get_job_store()
+        # 词典预览缓存的形状是 {任务ID: (签名, 结果)}，签名见 glossary_plan
+        self._gloss_cache: dict[str, tuple] = {}
 
     # ── 规则解析 ────────────────────────────────────────
     @staticmethod
@@ -93,7 +109,7 @@ class ReplaceService:
     # ── 全文读取（供 UI 展示转写结果，让用户通读发现错误词）──
     def get_text(self, job_id: str) -> str:
         """返回任务的转写全文（段落文本以换行拼接）。无任务/无段落返回空串。"""
-        job = self._store.get(job_id)
+        job = self._store.peek(job_id)
         if not job or not job.segments:
             return ""
         return "\n".join(s.text for s in job.segments)
@@ -146,6 +162,58 @@ class ReplaceService:
         for code, content in (cache.get("contents") or {}).items():
             self._store.set_contents(job_id, code, content)
 
+    # ── 精校稿同步 ──────────────────────────────────────
+    def _sync_polish(self, job_id: str, editor, note: str) -> dict:
+        """把同一批改写铺到精校稿上（有精校稿才做）。
+
+        editor(segments) -> (new_segments, stats)，stats 至少含 matched / segments。
+        精校稿缺失、或这次改写没命中精校正文，都静默跳过，绝不阻断原文替换；
+        真出错也只记日志并把「同步失败」带回消息，不让已经落地的原文改动白做。
+        """
+        try:
+            from app.services.polish_service import get_polish_service
+            ps = get_polish_service()
+            # 精校正跑着的时候别插一脚：它结稿时会按最新原文重写整套产物，
+            # 这时候改精校稿只会被覆盖，干脆留给它按改好的原文重跑
+            if str((ps.status(job_id) or {}).get("status") or "") in ("running", "queued"):
+                return {"exists": True, "matched": 0, "busy": True}
+            pol = ps.polished_segments(job_id)
+            if not pol:
+                return {"exists": False, "matched": 0}
+            segs_in = list(pol.get("segments") or [])
+            before = [s.text for s in segs_in]
+            new_segs, stats = editor(segs_in)
+            matched = _stat_of(stats, "matched", "total_matches")
+            # 命中不等于改动：规则把「Markdown」再替换成「Markdown」时命中数不为 0，
+            # 正文一字未改，这种不该重写整套精校产物，也不该占掉撤销快照
+            changed = sum(1 for i, s in enumerate(new_segs)
+                          if i >= len(before) or s.text != before[i])
+            if matched <= 0 or changed <= 0:
+                return {"exists": True, "matched": 0, "unchanged": True}
+            # 快照只存第一次：撤销一次回到最初，与 segments_original 同口径
+            ps.snapshot_for_swap(job_id, segs_in)
+            ps.write_segments(job_id, new_segs, level=str(pol.get("level") or ""), note=note)
+            return {"exists": True, "matched": matched,
+                    "segments": _stat_of(stats, "segments", "affected_segments")}
+        except Exception as e:  # noqa: BLE001 精校侧出错不该回滚原文
+            log.warning("精校稿同步失败 job=%s：%s", job_id, e, exc_info=True)
+            return {"exists": False, "matched": 0, "error": True}
+
+    @staticmethod
+    def _polish_note(sync: dict) -> str:
+        """替换结果里追加一句精校版状态，界面上一眼看出精校稿有没有跟着改。"""
+        if not sync:
+            return ""
+        if sync.get("error"):
+            return "；" + t("精校版同步失败")
+        if not sync.get("exists"):
+            return ""
+        if sync.get("busy"):
+            return "；" + t("精校进行中，未同步精校版")
+        if sync.get("unchanged"):
+            return "；" + t("精校版无需改动")
+        return "；" + t("精校版同步 {count} 处", count=int(sync.get("matched") or 0))
+
     # ── 应用 ────────────────────────────────────────────
     def apply(self, job_id: str, rules) -> dict:
         job = self._store.get(job_id)
@@ -168,12 +236,16 @@ class ReplaceService:
         text = "\n".join(s.text for s in new_segs)
         self._store.set_segments(job_id, new_segs, text=text)
         self._rebuild(job_id, new_segs, text)
+        # 同一套规则同时落到精校稿：精校正文与读者看到的成品不能只改一半
+        sync = self._sync_polish(
+            job_id, lambda segs: R.apply_rules_to_segments(segs, parsed), note="replace")
         out = ReplaceResult(
             True, "applied",
             t("已替换 {matches} 处（影响 {segments} 段）",
               matches=preview.total_matches, segments=preview.affected_segments)
             + (t("；{count} 条规则跳过", count=len(preview.invalid_rules))
-               if preview.invalid_rules else ""),
+               if preview.invalid_rules else "")
+            + self._polish_note(sync),
             matched=preview.total_matches,
         ).as_dict()
         if parsed:
@@ -209,11 +281,15 @@ class ReplaceService:
         text = "\n".join(s.text for s in new_segs)
         self._store.set_segments(job_id, new_segs, text=text)
         self._rebuild(job_id, new_segs, text)
+        # 精校稿同样只改第一处，保持「一次改一处」的节奏
+        sync = self._sync_polish(
+            job_id, lambda segs: R.apply_first_match(segs, parsed), note="replace-one")
         out = ReplaceResult(
             True, "applied",
             t("已替换第 1 处（第 {seg} 段：「{context}」）",
               seg=preview.samples[0]["seg"] + 1,
-              context=preview.samples[0]["context"]),
+              context=preview.samples[0]["context"])
+            + self._polish_note(sync),
             matched=1,
         ).as_dict()
         out["html"] = R.replaced_html(before_text, parsed)
@@ -230,6 +306,12 @@ class ReplaceService:
         text = "\n".join(s.text for s in orig)
         self._store.set_segments(job_id, orig, text=text)
         self._rebuild(job_id, orig, text)
+        # 精校稿一起回滚，否则原文撤了、精校版还留着那批改动
+        try:
+            from app.services.polish_service import get_polish_service
+            get_polish_service().restore_swap(job_id)
+        except Exception as e:  # noqa: BLE001 精校稿回滚失败不该挡住原文撤销
+            log.warning("精校稿回滚失败 job=%s：%s", job_id, e, exc_info=True)
         # 清空快照，避免二次撤销误用
         self._store.update(job_id, segments_original=[])
         return ReplaceResult(True, "undone", t("已撤销替换并重建全部格式")).as_dict()
@@ -260,16 +342,13 @@ class ReplaceService:
         默认优先返回转写时 job_runner 落盘的报告，避免每次进页面都重扫长文本；
         use_cache=False 时按当前段落重新计算（用户改过文本后要重算）。
         """
-        job = self._store.get(job_id)
+        job = self._store.peek(job_id)
         if not job:
             return {"ok": False, "message": t("任务不存在"), "groups": []}
         if not job.segments:
             return {"ok": False, "message": t("该任务还没有可分析的段落"), "groups": []}
 
         cfg = self._termfix_cfg()
-        # 没有术语表时的替代来源：从本文的高频英文词自举提示词，喂给下一次转写
-        prompt = T.suggest_prompt(job.segments, protect_extra=cfg["protect"])
-
         path = self._termfix_path(job_id)
         # 报告失效有两条判据，命中任一条都要按当前段落重算：
         # 1) 「归一之后写的、但不是按归一后文本重算的」老快照；
@@ -284,14 +363,21 @@ class ReplaceService:
                 if not stale and data.get("text_sig") != sig:
                     stale = True
                 if not stale:
-                    data.setdefault("suggested_prompt", prompt)
                     data["groups"] = [g for g in (data.get("groups") or [])
                                       if int(g.get("changed") or 0) > 0]
+                    # 自举提示词是喂给下一次转写的旁路信息，报告里存过就直接复用。
+                    # 原来不管命中缓存与否都把全文英文词重扫一遍，长稿白等几十毫秒。
+                    if not data.get("suggested_prompt"):
+                        data["suggested_prompt"] = T.suggest_prompt(
+                            job.segments, protect_extra=cfg["protect"])
                     data.update({"ok": True, "cached": True})
                     return data
             except (OSError, json.JSONDecodeError):
                 pass                                  # 报告坏了就重算，不报错
 
+        # 没有术语表时的替代来源：从本文的高频英文词自举提示词，喂给下一次转写。
+        # 只在真要重算时才跑，命中缓存不碰全文。
+        prompt = T.suggest_prompt(job.segments, protect_extra=cfg["protect"])
         plan = T.build_plan(job.segments, near=cfg["near"], ratio=cfg["ratio"],
                             protect_extra=cfg["protect"])
         data = plan.as_dict()
@@ -428,6 +514,9 @@ class ReplaceService:
         text = "\n".join(s.text for s in new_segs)
         self._store.set_segments(job_id, new_segs, text=text)
         self._rebuild(job_id, new_segs, text)
+        # 精校稿按同一份统一计划、同一批类别改写，两处写法不会各统一一半
+        sync = self._sync_polish(
+            job_id, lambda segs: T.normalize_segments(segs, plan, use_kinds), note="termfix")
         # 报告同步刷新：按改写后的段落重算再落盘，缓存里存的是「应用后」的扫描结果。
         # 若沿用应用前的 data，刷新页面读缓存会再次看到刚统一掉的那批建议。
         try:
@@ -448,7 +537,8 @@ class ReplaceService:
             pass
         result.update({"mode": "applied", "message":
                        t("已统一 {matches} 处术语写法（影响 {segments} 段）",
-                         matches=stats["matched"], segments=stats["segments"])})
+                         matches=stats["matched"], segments=stats["segments"])
+                       + self._polish_note(sync)})
         return result
 
     # ── 词典固化（形态 + 音译）──────────────────────────
@@ -483,7 +573,7 @@ class ReplaceService:
 
     def glossary_plan(self, job_id: str) -> dict:
         """扫描词典可固化的位置：转写时已固化过的记 applied，未固化的记待办。"""
-        job = self._store.get(job_id)
+        job = self._store.peek(job_id)
         if not job:
             return {"ok": False, "message": t("任务不存在")}
         if not job.segments:
@@ -491,19 +581,34 @@ class ReplaceService:
 
         cfg = self._glossary_cfg()
         entries = G.entries_from_config(cfg, self._glossary_domain(job))
-        # 全量（含 GUARD 级）扫一遍：页面要能看到「待确认」的候选
+        gpath = self._glossary_path(job_id)
+        # 预览结果缓存：五千多段扫一遍两百多毫秒，用户在任务之间来回切会反复算同一份东西。
+        # 签名带上文本指纹、词表内容、档位开关、已固化报告时间，任一项变了就重扫。
+        tsig = T.text_signature(job.segments)
+        try:
+            gstamp = gpath.stat().st_mtime_ns
+        except OSError:
+            gstamp = 0
+        sig = (tsig["segments"], tsig["crc32"], gstamp, bool(cfg.get("force_guard")),
+               tuple((e.canonical, e.tier) for e in entries))
+        hit = self._gloss_cache.get(job_id)
+        if hit and hit[0] == sig:
+            return dict(hit[1])
+        # 一遍扫完拿到两个口径：全量候选（含 GUARD 级）+ 按证据就够改的处数。
+        # 原来分两遍全文重扫，同样的匹配工作白做一遍，切任务时白等两百毫秒。
         _, scan = G.apply_segments(job.segments, entries, force_guard=True, dry_run=True)
-        # 当前档位真实可改的处数；dry_run 下 matched 恒为 0，容量在 plan_count 里
-        _, auto = G.apply_segments(job.segments, entries,
-                                   force_guard=bool(cfg.get("force_guard")), dry_run=True)
         samples = list(scan.get("samples") or [])
         pending = sum(int(s.get("count") or 0) for s in samples)
-        auto_n = int(auto.get("plan_count", 0) or 0)
+        # 当前档位放开 GUARD 时，可改处数就是全量；否则用 strict 口径
+        if cfg.get("force_guard"):
+            auto_n = int(scan.get("plan_count") or 0)
+        else:
+            auto_n = int(scan.get("plan_count_strict") or scan.get("plan_count") or 0)
         # 已固化的明细来自转写出口落盘的报告，不能拿"当前还能改多少"冒充已改
         applied: list = []
         matched = 0
         try:
-            p = self._glossary_path(job_id)
+            p = gpath
             if p.exists():
                 rep = json.loads(p.read_text(encoding="utf-8"))
                 applied = list(rep.get("applied") or [])
@@ -531,7 +636,7 @@ class ReplaceService:
         if matched and pending:
             msg += t("；此前已固化 {count} 处", count=matched)
         pv = G.prompt_budget(entries)     # 提示词名额去向
-        return {
+        result = {
             "ok": True, "message": msg,
             "applied": applied, "applied_count": matched,
             "pending_count": pending, "auto_count": auto_n,
@@ -542,6 +647,8 @@ class ReplaceService:
             "prompt_used": pv["used"],
             "prompt_total": pv["total"],
         }
+        self._gloss_cache[job_id] = (sig, result)
+        return result
 
     def glossary_apply(self, job_id: str, keys=None, force_guard: bool = False,
                        dry_run: bool = False) -> dict:
@@ -596,6 +703,18 @@ class ReplaceService:
         text = "\n".join(s.text for s in new_segs)
         self._store.set_segments(job_id, new_segs, text=text)
         self._rebuild(job_id, new_segs, text)
+        # 精校稿只改原文这批已确认的形态：detail 是这次真正改写过的 find→replace，
+        # 用它们反构造词条再强制，免得在精校正文上重新做一遍证据判定、只改一半
+        done = [d for d in (stats.get("detail") or []) if str(d.get("find") or "")]
+        ents_done = [G.GlossaryEntry(canonical=str(d.get("replace") or ""),
+                                     variants=(str(d.get("find")),),
+                                     tier=G.TIER_AUTO) for d in done] or entries
+        sync = self._sync_polish(
+            job_id,
+            lambda segs: G.apply_segments(
+                segs, ents_done,
+                force_guard=bool(force_guard or cfg.get("force_guard")), dry_run=False),
+            note="glossary")
         # 报告同步刷新，替换页回看时不会再重复提示同一批误识
         try:
             plan = self.glossary_plan(job_id)
@@ -609,7 +728,8 @@ class ReplaceService:
             pass
         result.update({"mode": "applied", "message":
                        t("已固化 {matches} 处术语（影响 {segments} 段）",
-                         matches=stats["matched"], segments=stats["segments"])})
+                         matches=stats["matched"], segments=stats["segments"])
+                       + self._polish_note(sync)})
         return result
 
     # ── 词表持久化 ──────────────────────────────────────
