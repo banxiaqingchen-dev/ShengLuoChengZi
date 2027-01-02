@@ -17,6 +17,7 @@ from difflib import SequenceMatcher
 from typing import Any, Iterable, Mapping, Optional
 
 from app.core import prompt_guard as PG
+from app.i18n import t
 from app.core import prompt_params as PPM
 from app.core import prompt_vault as _vault
 
@@ -122,7 +123,7 @@ def parse_extract(raw: str) -> dict:
                 except ValueError:
                     data = None
     if not isinstance(data, dict):
-        raise ValueError("返回不是合法 JSON 对象")
+        raise ValueError(t("返回不是合法 JSON 对象"))
 
     out: dict[str, list[dict]] = {key: [] for key in GROUP_LABELS}
     for item in _as_list(data.get("interview_tips")):

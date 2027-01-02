@@ -52,7 +52,9 @@ STATE_SAVE_INTERVAL = 1.0
 STATE_FIELDS = ("status", "percent", "step", "error", "source",
                 "hit_count", "window_count", "coverage", "chars",
                 "tips", "materials", "questions", "terms", "rejected",
-                "elapsed", "model", "started_at", "finished_at")
+                "elapsed", "model", "started_at", "finished_at",
+                "tokens", "tokens_estimated", "calls",
+                "orig_chars", "polished_chars", "material_chars")
 
 LIBRARY_KINDS = {"tip": "技巧", "material": "素材"}
 
@@ -281,6 +283,17 @@ class InterviewService:
             log.warning("精校正文读取失败，面试按原转写处理: %s", job_id)
             return {}
 
+    def _text_chars(self, job_id: str) -> tuple[int, int]:
+        """整篇转写原文与精校文本各多少字，卡片上分开显示。"""
+        try:
+            rows, _times = self._seg_rows(job_id, "original")
+            orig = sum(len(str(row.get("text") or "")) for row in rows)
+        except InterviewError:
+            orig = 0
+        polished = self._polished_texts(job_id) or {}
+        after = sum(len(str(text or "")) for text in polished.values()) if polished else 0
+        return orig, after
+
     # ── 命中预览 ─────────────────────────────────────────
     def scan(self, job_id: str, source: str = "original", before: Optional[int] = None,
              after: Optional[int] = None, extra: Optional[Iterable[str]] = None,
@@ -411,6 +424,7 @@ class InterviewService:
                           enable_related=payload.get("enable_related"))
         stats = fired["stats"]
         windows = fired["windows"]
+        orig_chars, polished_chars = self._text_chars(job_id)
         if not windows:
             raise InterviewError("本篇没有检测到面试相关表述。可以换词表再扫，"
                                  "或勾选「强制全篇」再提炼（成本更高、结果可能不聚焦）", "empty")
@@ -428,6 +442,9 @@ class InterviewService:
                 "tips": 0, "materials": 0, "questions": 0, "terms": 0, "rejected": 0,
                 "elapsed": 0.0, "model": self._model_name(payload),
                 "started_at": _now(), "finished_at": 0.0,
+                "tokens": 0, "tokens_estimated": False, "calls": 0,
+                "orig_chars": orig_chars, "polished_chars": polished_chars,
+                "material_chars": 0,
                 "prev": prev,
             }
             self._pending[job_id] = {
@@ -501,6 +518,8 @@ class InterviewService:
         merged = IP.merge_blocks(blocks)
         elapsed = round(time.time() - began, 1)
         stats = fired.get("stats") or {}
+        usage = client.usage()
+        orig_chars, polished_chars = self._text_chars(job_id)
         meta = {
             "job_id": job_id,
             "source_name": pending.get("source_name") or job_id,
@@ -508,7 +527,17 @@ class InterviewService:
             "stats": stats,
             "windows": fired.get("windows") or [],
             "rejected": rejected,
+            "tokens": int(usage.get("total_tokens") or 0),
+            "tokens_estimated": int(usage.get("estimated") or 0) > 0,
+            "calls": int(usage.get("calls") or 0),
+            "orig_chars": orig_chars,
+            "polished_chars": polished_chars,
         }
+        try:
+            # 素材正文就是落盘那份 Markdown，先按同一套拼装算字数
+            meta["material_chars"] = len(IP.build_markdown(merged, meta))
+        except Exception:  # noqa: BLE001 字数算不出来不影响落盘
+            meta["material_chars"] = 0
         try:
             files, merged_lib = self._write(pending, merged, meta)
         except OSError as e:
@@ -527,6 +556,12 @@ class InterviewService:
                 "questions": len(merged.get("likely_questions") or []),
                 "terms": len(merged.get("terms") or []),
                 "rejected": rejected, "elapsed": elapsed, "model": model,
+                "tokens": meta.get("tokens") or 0,
+                "tokens_estimated": bool(meta.get("tokens_estimated")),
+                "calls": meta.get("calls") or 0,
+                "orig_chars": meta.get("orig_chars") or 0,
+                "polished_chars": meta.get("polished_chars") or 0,
+                "material_chars": meta.get("material_chars") or 0,
                 "finished_at": _now(), "files": files, "library_entries": merged_lib,
             })
         self._persist(job_id, force=True)
@@ -710,6 +745,12 @@ class InterviewService:
             "created_at": _now(),
             "model": meta.get("model"),
             "stats": meta.get("stats") or {},
+            "tokens": meta.get("tokens") or 0,
+            "tokens_estimated": bool(meta.get("tokens_estimated")),
+            "calls": meta.get("calls") or 0,
+            "orig_chars": meta.get("orig_chars") or 0,
+            "polished_chars": meta.get("polished_chars") or 0,
+            "material_chars": meta.get("material_chars") or 0,
             "rejected_out_of_window": meta.get("rejected", 0),
             "windows": [
                 {k: win.get(k) for k in ("index", "time", "pid_start", "pid_end",
@@ -1013,6 +1054,13 @@ class InterviewService:
             "terms": _int(st.get("terms") or len((payload.get("result") or {}).get("terms") or [])),
             "rejected": _int(st.get("rejected") or payload.get("rejected_out_of_window")),
             "elapsed": float(st.get("elapsed") or 0.0),
+            "tokens": _int(st.get("tokens") or payload.get("tokens")),
+            "tokens_estimated": bool(st.get("tokens_estimated")
+                                     or payload.get("tokens_estimated")),
+            "calls": _int(st.get("calls") or payload.get("calls")),
+            "orig_chars": _int(st.get("orig_chars") or payload.get("orig_chars")),
+            "polished_chars": _int(st.get("polished_chars") or payload.get("polished_chars")),
+            "material_chars": _int(st.get("material_chars") or payload.get("material_chars")),
             "model": str(st.get("model") or payload.get("model") or ""),
             "files": files,
             "dir": str(out_dir),

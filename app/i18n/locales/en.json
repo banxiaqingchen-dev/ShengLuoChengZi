@@ -431,5 +431,15 @@
   "；{count} 条规则跳过": "; {count} rules skipped",
   "；原转写已同步 {count} 处": "; raw transcript synced in {count} places",
   "；原转写未改动": "; raw transcript left unchanged",
-  "；此前已固化 {count} 处": "; {count} places already fixed"
+  "；此前已固化 {count} 处": "; {count} places already fixed",
+  "转写进行中，不能再加载模型。请等当前任务结束或先取消。": "Transcription in progress; cannot load a model. Wait for the current job to finish or cancel it first.",
+  "转写进行中，无法停止服务。请先取消当前任务。": "Transcription in progress; cannot stop the service. Cancel the current job first.",
+  "canonical 不能为空，或 variant 中的正则无法编译": "canonical is required, or a variant regex failed to compile",
+  "canonical 不能为空": "canonical is required",
+  "缺少 id 字段": "Missing id field",
+  "返回不是合法 JSON 对象": "Response is not a valid JSON object",
+  "未知的提示词参数分组：{section}": "Unknown prompt parameter section: {section}",
+  "其他": "Other",
+  "自动判定": "Auto-detect",
+  "AI 产品经理": "AI product manager"
 }

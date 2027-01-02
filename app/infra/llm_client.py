@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from typing import Iterable, Iterator, Optional
 
@@ -157,6 +158,12 @@ class LLMClient:
         self.max_retries = max(0, int(max_retries))
         # 最近一次流式调用的收尾原因，供调用方判断是否被长度上限截断
         self.last_finish_reason = ""
+        # 词元用量：任务开始时 reset_usage()，结束时 usage() 取本次累计。
+        # 上游回 usage 就记真实值；没回就按字符估一份并用 estimated 计数标出来，
+        # 界面按「约」显示，免得把估算值当账单看。
+        self._usage = {"prompt_tokens": 0, "completion_tokens": 0,
+                       "total_tokens": 0, "calls": 0, "estimated": 0}
+        self._usage_lock = threading.Lock()
         if not self.base_url:
             raise LLMConfigError("未配置模型地址（base_url）")
         if not self.model:
@@ -256,6 +263,8 @@ class LLMClient:
         except ValueError as e:
             raise LLMResponseError("模型返回了非 JSON 内容", resp.status_code, resp.text[:300]) from e
 
+        # 撞长度上限也算已经花掉的词元：先记账再判内容
+        self._record_usage(data, messages)
         return self._extract_content(data, resp.status_code)
 
     @staticmethod
@@ -292,12 +301,22 @@ class LLMClient:
         """逐块产出增量文本；调用方负责拼接。错误分类与非流式一致。"""
         self.last_finish_reason = ""
         payload = self._payload(messages, temperature, max_tokens, stream=True)
+        # 要末帧的 usage 只能显式声明；上游不认这个字段时下面会去掉再发一次
+        payload["stream_options"] = {"include_usage": True}
         endpoint = self.endpoint()
-        try:
-            resp = requests.post(endpoint, headers=self._headers(),
-                                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+
+        def _post(body: dict):
+            return requests.post(endpoint, headers=self._headers(),
+                                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                  timeout=self.timeout, stream=True,
                                  proxies=proxies_for_url(endpoint))
+
+        try:
+            resp = _post(payload)
+            if (resp.status_code == 400 and not _is_policy_error(resp.text)
+                    and not _is_context_error(resp.text)):
+                payload.pop("stream_options", None)
+                resp = _post(payload)
         except requests.Timeout as e:
             raise LLMNetworkError(f"模型响应超时（超过 {int(self.timeout)} 秒）") from e
         except requests.RequestException as e:
@@ -306,34 +325,112 @@ class LLMClient:
         if resp.status_code != 200:
             raise self._classify(resp.status_code, resp.text)
 
-        for raw in resp.iter_lines(decode_unicode=True):
-            if not raw:
-                continue
-            line = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue
-            chunk = line[5:].strip()
-            if chunk in ("", "[DONE]"):
-                if chunk == "[DONE]":
-                    break
-                continue
+        pieces: list[str] = []
+        billed = False
+        try:
+            for raw in resp.iter_lines(decode_unicode=True):
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk in ("", "[DONE]"):
+                    if chunk == "[DONE]":
+                        break
+                    continue
+                try:
+                    obj = json.loads(chunk)
+                except ValueError:
+                    continue
+                # 末帧只带 usage、choices 为空；有些上游每帧都带，只记第一帧
+                if isinstance(obj, dict) and obj.get("usage") and not billed:
+                    self._record_usage(obj, messages)
+                    billed = True
+                for choice in obj.get("choices") or []:
+                    delta = (choice or {}).get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        text = str(piece)
+                        pieces.append(text)
+                        yield text
+                    reason = str((choice or {}).get("finish_reason") or "").strip().lower()
+                    if reason:
+                        self.last_finish_reason = reason
+                        if reason == "length":
+                            # 流式已经吐出去的内容收不回来，只能留痕；
+                            # 末尾补全交给上层按末句完整性判断
+                            log.warning("流式输出撞到长度上限（finish_reason=length），正文可能被截断")
+        finally:
+            # 中途被打断也把已经收到的正文算进去，别把花掉的词元漏掉
+            if not billed:
+                self._record_usage({}, messages, "".join(pieces))
+
+    # ── 词元用量 ────────────────────────────────────────
+    def reset_usage(self) -> None:
+        """任务开始前清零，之后所有调用都算这一次的。"""
+        with self._usage_lock:
+            for key in self._usage:
+                self._usage[key] = 0
+
+    def usage(self) -> dict:
+        """本次累计用量。estimated 是其中靠字符估算的调用次数。"""
+        with self._usage_lock:
+            return dict(self._usage)
+
+    def _add_usage(self, prompt: int = 0, completion: int = 0,
+                   total: int = 0, estimated: bool = False) -> None:
+        prompt = max(0, int(prompt or 0))
+        completion = max(0, int(completion or 0))
+        total = max(0, int(total or 0)) or (prompt + completion)
+        with self._usage_lock:
+            self._usage["prompt_tokens"] += prompt
+            self._usage["completion_tokens"] += completion
+            self._usage["total_tokens"] += total
+            self._usage["calls"] += 1
+            if estimated:
+                self._usage["estimated"] += 1
+
+    @staticmethod
+    def _estimate_text_tokens(text: str) -> int:
+        """没拿到 usage 时的粗估：汉字约 0.7 词元，其余字符约 3.5 个一词元。"""
+        body = str(text or "")
+        if not body:
+            return 0
+        cjk = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
+        other = len(body) - cjk
+        return max(1, int(cjk * 0.7 + other / 3.5))
+
+    @classmethod
+    def _estimate_prompt_tokens(cls, messages: list[dict]) -> int:
+        return sum(cls._estimate_text_tokens(str((m or {}).get("content") or ""))
+                   for m in (messages or []) if isinstance(m, dict))
+
+    def _record_usage(self, data: dict, messages: list[dict],
+                      out_text: str = "") -> None:
+        raw = (data or {}).get("usage") if isinstance(data, dict) else None
+        if isinstance(raw, dict):
+            prompt = int(raw.get("prompt_tokens") or 0)
+            completion = int(raw.get("completion_tokens") or 0)
+            total = int(raw.get("total_tokens") or 0)
+            if prompt or completion or total:
+                self._add_usage(prompt, completion, total)
+                return
+        if not out_text:
+            # 非流式没传正文时自己从响应里取，否则输出侧会被算成 0
             try:
-                obj = json.loads(chunk)
-            except ValueError:
-                continue
-            for choice in obj.get("choices") or []:
-                delta = (choice or {}).get("delta") or {}
-                piece = delta.get("content")
-                if piece:
-                    yield str(piece)
-                reason = str((choice or {}).get("finish_reason") or "").strip().lower()
-                if reason:
-                    self.last_finish_reason = reason
-                    if reason == "length":
-                        # 流式已经吐出去的内容收不回来，只能留痕；
-                        # 末尾补全交给上层按末句完整性判断
-                        log.warning("流式输出撞到长度上限（finish_reason=length），正文可能被截断")
+                choices = (data or {}).get("choices") or []
+                msg = (choices[0] or {}).get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, list):
+                    content = "".join(str((part or {}).get("text") or "")
+                                      for part in content if isinstance(part, dict))
+                out_text = str(content or "")
+            except (AttributeError, IndexError, TypeError):
+                out_text = ""
+        self._add_usage(self._estimate_prompt_tokens(messages),
+                        self._estimate_text_tokens(out_text), estimated=True)
 
     # ── 诊断 ────────────────────────────────────────────
     def describe(self) -> dict:

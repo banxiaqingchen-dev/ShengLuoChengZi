@@ -1111,6 +1111,8 @@ const noteCount = computed(() => noteS().count)
 /** 媒体目录名，用于在卡片上显示「存在哪个文件夹」：后端给 dir_name 就直接用 */
 // 「存于」取相对数据根的两级串（媒体目录\任务子目录），旧缓存回退媒体名
 const noteDirLabel = computed(() => noteS().dirRel || noteS().dirName || '')
+/** 词元六位数带千分位才好读；是否有估算由模板加「约」 */
+const noteTokenText = computed(() => Number(noteS().tokens || 0).toLocaleString())
 
 /**
  * 精校（F12）：逐段原地清洗，产物落「精校版/」子目录，原转写产物一律不动。
@@ -1172,6 +1174,7 @@ const polishRatio = computed(() => {
   return before ? Math.round((polishS().charsAfter / before) * 1000) / 10 : 0
 })
 /** 删词取次数前 8 名，多了页面装不下 */
+const polishTokenText = computed(() => Number(polishS().tokens || 0).toLocaleString())
 const polishWords = computed(() =>
   Object.entries(polishS().removedWords || {})
     .sort((a, b) => b[1] - a[1])
@@ -1519,6 +1522,7 @@ const ivTailFiles = computed(() => (ivFiles.value || []).filter(f => f.kind !== 
 const ivDirLabel = computed(() => ivResult.value?.dir_rel || ivResult.value?.dir_name || '')
 const ivCount = computed(() => Number(ivResult.value?.count ?? 0))
 const ivRejected = computed(() => Number(ivResult.value?.rejected ?? 0))
+const ivTokenText = computed(() => Number(ivResult.value?.tokens ?? 0).toLocaleString())
 
 /** 成篇按环节/主题分组：顺序与前端的固定枚举一致，未知取值兜到「其他」 */
 const IV_STAGES = ['自我介绍', '项目讲述', '追问应对', '反问', '收尾', '通用', '其他']
@@ -2165,6 +2169,39 @@ onUnmounted(() => ivStopPoll())
 
             <p v-if="noteError" class="mt-2 text-meta text-danger">{{ noteError }}</p>
 
+            <div v-if="noteHtml" class="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div class="rounded-md border border-line px-3 py-2">
+                <p class="text-meta text-ink-3">{{ t('文本字数') }}</p>
+                <p class="mt-1 text-body font-medium text-ink-1">
+                  {{ t('{p1} 字', { p1: noteS().origChars }) }}
+                </p>
+                <p class="text-meta text-ink-3">
+                  {{ t('原文 {p1} 字 · 精校 {p2} 字', { p1: noteS().origChars, p2: noteS().polishedChars }) }}
+                </p>
+              </div>
+              <div class="rounded-md border border-line px-3 py-2">
+                <p class="text-meta text-ink-3">{{ t('耗时') }}</p>
+                <p class="mt-1 text-body font-medium text-ink-1">
+                  {{ noteS().elapsed ? t('{p1} 秒', { p1: Math.round(noteS().elapsed) }) : '—' }}
+                </p>
+              </div>
+              <div class="rounded-md border border-line px-3 py-2">
+                <p class="text-meta text-ink-3">{{ t('词元消耗') }}</p>
+                <p class="mt-1 text-body font-medium text-ink-1">
+                  <template v-if="noteS().tokens">
+                    {{ noteS().tokensEstimated
+                      ? t('约 {p1} 词元', { p1: noteTokenText })
+                      : t('{p1} 词元', { p1: noteTokenText }) }}
+                  </template>
+                  <template v-else>—</template>
+                </p>
+              </div>
+              <div class="rounded-md border border-line px-3 py-2">
+                <p class="text-meta text-ink-3">{{ t('笔记字数') }}</p>
+                <p class="mt-1 text-body font-medium text-ink-1">{{ t('{p1} 字', { p1: noteMarkdown.length }) }}</p>
+              </div>
+            </div>
+
             <div v-if="noteHtml" class="mt-4">
               <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <span class="text-meta text-ink-2">
@@ -2748,7 +2785,7 @@ onUnmounted(() => ivStopPoll())
             <p v-if="polishError" class="mt-2 text-meta text-danger">{{ polishError }}</p>
 
             <template v-if="polishDone">
-              <div class="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div class="mt-4 grid grid-cols-2 gap-3 md:grid-cols-5">
                 <div class="rounded-md border border-line px-3 py-2">
                   <p class="text-meta text-ink-3">{{ t('字数') }}</p>
                   <p class="mt-1 text-body font-medium text-ink-1">
@@ -2782,6 +2819,17 @@ onUnmounted(() => ivStopPoll())
                   </p>
                   <p class="truncate text-meta text-ink-3" :title="polishS().model">
                     {{ polishS().model || t('未记录模型') }}
+                  </p>
+                </div>
+                <div class="rounded-md border border-line px-3 py-2">
+                  <p class="text-meta text-ink-3">{{ t('词元消耗') }}</p>
+                  <p class="mt-1 text-body font-medium text-ink-1">
+                    <template v-if="polishS().tokens">
+                      {{ polishS().tokensEstimated
+                        ? t('约 {p1} 词元', { p1: polishTokenText })
+                        : t('{p1} 词元', { p1: polishTokenText }) }}
+                    </template>
+                    <template v-else>—</template>
                   </p>
                 </div>
               </div>
@@ -3164,6 +3212,40 @@ onUnmounted(() => ivStopPoll())
                 <div class="rounded-md border border-line px-3 py-2">
                   <p class="text-meta text-ink-3">{{ t('术语') }}</p>
                   <p class="mt-1 text-body font-medium text-ink-1">{{ t('{p1} 条', { p1: ivTerms.length }) }}</p>
+                </div>
+                <div class="rounded-md border border-line px-3 py-2">
+                  <p class="text-meta text-ink-3">{{ t('文本字数') }}</p>
+                  <p class="mt-1 text-body font-medium text-ink-1">
+                    {{ t('{p1} 字', { p1: ivResult?.orig_chars ?? 0 }) }}
+                  </p>
+                  <p class="text-meta text-ink-3">
+                    {{ t('原文 {p1} 字 · 精校 {p2} 字', {
+                      p1: ivResult?.orig_chars ?? 0, p2: ivResult?.polished_chars ?? 0,
+                    }) }}
+                  </p>
+                </div>
+                <div class="rounded-md border border-line px-3 py-2">
+                  <p class="text-meta text-ink-3">{{ t('耗时') }}</p>
+                  <p class="mt-1 text-body font-medium text-ink-1">
+                    {{ ivResult?.elapsed ? t('{p1} 秒', { p1: Math.round(ivResult.elapsed) }) : '—' }}
+                  </p>
+                </div>
+                <div class="rounded-md border border-line px-3 py-2">
+                  <p class="text-meta text-ink-3">{{ t('词元消耗') }}</p>
+                  <p class="mt-1 text-body font-medium text-ink-1">
+                    <template v-if="ivResult?.tokens">
+                      {{ ivResult?.tokens_estimated
+                        ? t('约 {p1} 词元', { p1: ivTokenText })
+                        : t('{p1} 词元', { p1: ivTokenText }) }}
+                    </template>
+                    <template v-else>—</template>
+                  </p>
+                </div>
+                <div class="rounded-md border border-line px-3 py-2">
+                  <p class="text-meta text-ink-3">{{ t('素材字数') }}</p>
+                  <p class="mt-1 text-body font-medium text-ink-1">
+                    {{ t('{p1} 字', { p1: ivResult?.material_chars ?? 0 }) }}
+                  </p>
                 </div>
               </div>
 

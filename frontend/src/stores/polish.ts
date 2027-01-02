@@ -33,6 +33,9 @@ export type PolishViewState = {
   removedWords: Record<string, number>
   chunks: number
   elapsed: number
+  /** 本次精校的词元消耗；估算值用 tokensEstimated 标出来 */
+  tokens: number
+  tokensEstimated: boolean
   model: string
   files: PolishFile[]
   dir: string
@@ -63,6 +66,8 @@ function blank(): PolishViewState {
     removedWords: {},
     chunks: 0,
     elapsed: 0,
+    tokens: 0,
+    tokensEstimated: false,
     model: '',
     files: [],
     dir: '',
@@ -120,6 +125,8 @@ export const usePolishStore = defineStore('polish', () => {
     s.removedWords = r.removed_words || {}
     s.chunks = r.chunks || 0
     s.elapsed = r.elapsed || 0
+    s.tokens = r.tokens || 0
+    s.tokensEstimated = !!r.tokens_estimated
     s.model = r.model || ''
     s.files = r.files || []
     s.dir = r.dir || ''
@@ -158,6 +165,10 @@ export const usePolishStore = defineStore('polish', () => {
     s.charsAfter = t.chars_after || s.charsAfter
     s.fallback = t.fallback || s.fallback
     s.elapsed = t.elapsed || s.elapsed
+    if (typeof t.tokens === 'number' && t.tokens > 0) {
+      s.tokens = t.tokens
+      s.tokensEstimated = !!t.tokens_estimated
+    }
     s.position = t.position || 0
     if (isLive(prev) && (s.status === 'done' || s.status === 'error')) {
       finished.value = { jobId, at: Date.now() }

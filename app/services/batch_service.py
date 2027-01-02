@@ -25,6 +25,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from app.i18n import t
 
 from app.core.models import JobKind, TranscribeOptions
 from app.infra import paths
@@ -158,7 +159,7 @@ class BatchService:
                 try:
                     data = json.loads(f.read_text(encoding="utf-8"))
                     if not isinstance(data, dict) or not data.get("id"):
-                        raise ValueError("缺少 id 字段")
+                        raise ValueError(t("缺少 id 字段"))
                 except Exception as e:  # noqa: BLE001
                     # 坏文件跳过并留路径，不删除不覆盖（方案 §11 第三处边界）
                     logger.warning("批次记录解析失败，已跳过：%s（%s）", f, e)

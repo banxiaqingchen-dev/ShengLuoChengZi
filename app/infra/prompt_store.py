@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from app.core import prompt_params as PPM
+from app.i18n import t
 from app.core import prompt_vault as vault
 from app.infra import paths
 
@@ -159,7 +160,7 @@ def load_params(section: str, force: bool = False) -> dict[str, Any]:
 def save_params(section: str, values: Mapping[str, Any]) -> dict[str, Any]:
     """写某链路参数并回读校验结果。"""
     if section not in PPM.SECTIONS:
-        raise ValueError(f"未知的提示词参数分组：{section}")
+        raise ValueError(t("未知的提示词参数分组：{section}", section=section))
     clean = PPM.normalize(section, values)
     path = params_file()
     with _LOCK:

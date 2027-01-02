@@ -50,7 +50,7 @@ const domain = defineModel<string>('domain', { default: '' })
 const domainSelectOptions = computed<Option[]>(() =>
   props.domains.map((d) => ({
     value: d.id,
-    label: d.id ? `${d.label}（+${d.entries} 条）` : d.label,
+    label: d.id ? t('{p1}（+{p2} 条）', { p1: t(d.label), p2: d.entries }) : t(d.label),
   })),
 )
 </script>

@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from app.i18n import t
 import threading
 from pathlib import Path
 from typing import Optional
@@ -561,7 +562,7 @@ def upsert(payload: dict, cfg=None) -> dict:
     """
     row = _norm_item(payload, "auto", "custom", True, USER_FILE_NAME)
     if not row:
-        raise ValueError("canonical 不能为空，或 variant 中的正则无法编译")
+        raise ValueError(t("canonical 不能为空，或 variant 中的正则无法编译"))
     with _LOCK:
         doc = _load_user_doc()
         rows = doc["rows"]
@@ -656,7 +657,7 @@ def revoke(canonical: str, domain: str = "", cfg=None) -> dict:
     """
     key = _key(canonical)
     if not key:
-        raise ValueError("canonical 不能为空")
+        raise ValueError(t("canonical 不能为空"))
     want = str(domain or "").strip().lower()
     with _LOCK:
         doc = _load_user_doc()
@@ -706,7 +707,7 @@ def remove(canonical: str, domain: str = "", cfg=None) -> dict:
     """
     key = _key(canonical)
     if not key:
-        raise ValueError("canonical 不能为空")
+        raise ValueError(t("canonical 不能为空"))
     want = str(domain or "").strip().lower()
     with _LOCK:
         doc = _load_user_doc()

@@ -31,6 +31,13 @@ export interface NoteViewState {
   path: string
   docx: string
   chars: number
+  /** 本次生成耗时（秒）与词元消耗；tokensEstimated 为真时界面显示「约」 */
+  elapsed: number
+  tokens: number
+  tokensEstimated: boolean
+  /** 取材文本两侧字数：转写原文与精校文本 */
+  origChars: number
+  polishedChars: number
   /** 笔记落盘的任务目录 data/<媒体名>/<job_id>/ */
   dir: string
   /** 相对数据根的两级串「媒体目录\任务子目录」，卡片「存于」文案用 */
@@ -56,6 +63,11 @@ function blank(): NoteViewState {
     path: '',
     docx: '',
     chars: 0,
+    elapsed: 0,
+    tokens: 0,
+    tokensEstimated: false,
+    origChars: 0,
+    polishedChars: 0,
     dir: '',
     dirRel: '',
     dirName: '',
@@ -134,6 +146,11 @@ export const useNoteStore = defineStore('note', () => {
     state.path = r.path || ''
     state.docx = r.docx || ''
     state.chars = Number(r.chars) || 0
+    state.elapsed = Number(r.elapsed) || 0
+    state.tokens = Number(r.tokens) || 0
+    state.tokensEstimated = !!r.tokens_estimated
+    state.origChars = Number(r.orig_chars) || 0
+    state.polishedChars = Number(r.polished_chars) || 0
     state.dir = r.dir || state.dir
     state.dirRel = r.dir_rel || state.dirRel
   state.dirName = r.dir_name || state.dirName
@@ -170,6 +187,15 @@ export const useNoteStore = defineStore('note', () => {
     state.docx = t.docx || state.docx
     state.position = Number(t.position) || 0
     if (typeof t.chars === 'number' && t.chars > 0) state.chars = t.chars
+    if (typeof t.tokens === 'number' && t.tokens > 0) {
+      state.tokens = t.tokens
+      state.tokensEstimated = !!t.tokens_estimated
+    }
+    if (typeof t.elapsed === 'number' && t.elapsed > 0) state.elapsed = t.elapsed
+    if (typeof t.orig_chars === 'number' && t.orig_chars > 0) state.origChars = t.orig_chars
+    if (typeof t.polished_chars === 'number' && t.polished_chars > 0) {
+      state.polishedChars = t.polished_chars
+    }
     // 从跑的变成终态：交给页面弹提示；正文由 hydrate 补
     if (isLive(prev) && (t.status === 'done' || t.status === 'error')) {
       finished.value = { jobId: t.job_id, at: Date.now() }

@@ -106,7 +106,8 @@ SWAP_UNDO_FILE = "polish_swap_undo.json"
 STATE_FIELDS = ("status", "percent", "step", "error", "level", "dry_run",
                 "chars_before", "chars_after", "fallback", "suspicious",
                 "changed", "chunks", "done_chunks", "elapsed", "model",
-                "started_at", "finished_at", "latin_candidates")
+                "started_at", "finished_at", "latin_candidates",
+                "tokens", "tokens_estimated", "calls")
 
 # 切片：按段边界累计到 1000 字就收口，单片最大约 1000 加一个段落的长度。
 # 实测 agnes-3.0-flash 逐行 JSON 输出体积约为输入正文的 4 倍以上（每段一套键名与引号），
@@ -568,6 +569,8 @@ class PolishService:
         with self._lock:
             self._state[job_id]["chunks"] = len(chunks)
         client = self._client(overrides)
+        # 本次精校的词元从零开始算：重试、被拦后重发、探测请求都算在同一次里
+        client.reset_usage()
 
         picked: dict[int, str] = {}
         fallback: list[dict] = []
@@ -693,9 +696,15 @@ class PolishService:
         after_rows = [(pid, picked.get(pid, text)) for pid, text in rows]
         after_chars = sum(len(t) for _, t in after_rows)
         elapsed = round(time.time() - started, 1)
+        usage = client.usage()
+        tokens = int(usage.get("total_tokens") or 0)
+        tokens_estimated = int(usage.get("estimated") or 0) > 0
+        calls = int(usage.get("calls") or 0)
         with self._lock:
             self._state[job_id].update({"chars_after": after_chars,
-                                        "elapsed": elapsed})
+                                        "elapsed": elapsed, "tokens": tokens,
+                                        "tokens_estimated": tokens_estimated,
+                                        "calls": calls})
         fb_pids = {int(f.get("pid") or 0) for f in fallback}
         changed_count = 0
         row_list: list[dict] = []
@@ -718,7 +727,8 @@ class PolishService:
             self._progress(job_id, 93.0, t("写入精校版产物"))
             files = self._write(job, level, rows, after_rows, fallback, suspects,
                                 removed_total, before_chars, after_chars, elapsed,
-                                dry_run, self._model_name(overrides))
+                                dry_run, self._model_name(overrides),
+                                tokens, tokens_estimated)
             # 英文原形校准候选：次数与上下文都在精校后的正文上重算，不采信模型自报
             self._progress(job_id, 97.0, t("整理英文原形候选"))
             latin_count = self._write_latin(job, term_rows, after_rows, level,
@@ -734,7 +744,8 @@ class PolishService:
                             "step": t("试跑完成") if dry_run else t("精校完成"),
                             "error": "", "finished_at": finished,
                             "chars_after": after_chars, "elapsed": elapsed,
-                            "changed": changed_count,
+                            "tokens": tokens, "tokens_estimated": tokens_estimated,
+                            "calls": calls, "changed": changed_count,
                             "fallback": len(fallback), "suspicious": len(suspects),
                             "latin_candidates": latin_count})
                 if dry_run:
@@ -748,7 +759,8 @@ class PolishService:
     # ── 落盘 ────────────────────────────────────────────
     def _write(self, job, level: str, rows, after_rows, fallback, suspects,
                removed_total, before_chars: int, after_chars: int,
-               elapsed: float, dry_run: bool, model: str = "") -> list[dict]:
+               elapsed: float, dry_run: bool, model: str = "",
+               tokens: int = 0, tokens_estimated: bool = False) -> list[dict]:
         out_dir = self._dir(job.id)
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = os.path.splitext(os.path.basename(str(getattr(job, "source_path", "") or "")))[0][:40]
@@ -801,6 +813,8 @@ class PolishService:
             "suspicious_count": len(suspects),
             "suspicious": suspects[:200],
             "elapsed": elapsed,
+            "tokens": int(tokens or 0),
+            "tokens_estimated": bool(tokens_estimated),
             "finished_at": time.time(),
             "rows": [{"pid": pid, "before": text, "after": mapping.get(pid, text),
                       "fallback": pid in fb_pid_set}
@@ -1001,6 +1015,10 @@ class PolishService:
             "removed_words": report.get("removed_words") or {},
             "chunks": int(st.get("chunks") or report.get("chunks") or 0),
             "elapsed": float(st.get("elapsed") or report.get("elapsed") or 0.0),
+            "tokens": int(st.get("tokens") or report.get("tokens") or 0),
+            "tokens_estimated": bool(st.get("tokens_estimated")
+                                     or report.get("tokens_estimated")),
+            "calls": int(st.get("calls") or report.get("calls") or 0),
             "model": str(st.get("model") or report.get("model") or ""),
             "files": files,
             "dir": str(self._dir(job_id)),
@@ -1050,6 +1068,8 @@ class PolishService:
                 "chars_after": int(st.get("chars_after") or 0),
                 "fallback": int(st.get("fallback") or 0),
                 "elapsed": float(st.get("elapsed") or 0.0),
+                "tokens": int(st.get("tokens") or 0),
+                "tokens_estimated": bool(st.get("tokens_estimated")),
                 "position": self._queue_position(job_id) if st.get("status") == "queued" else 0,
             })
         return {"ok": True, "tasks": out}

@@ -664,6 +664,14 @@ export interface NoteTask {
   chars: number
   created_at: number
   position: number
+  /** 本次生成耗时（秒）、词元消耗与取材两侧字数，旧任务为 0 */
+  elapsed: number
+  tokens: number
+  /** 词元里有靠字符估算的部分时为 true，界面显示「约」 */
+  tokens_estimated: boolean
+  calls: number
+  orig_chars: number
+  polished_chars: number
 }
 
 export interface NoteTasks {
@@ -695,6 +703,13 @@ export interface NoteResult {
   html: string
   chars: number
   created_at: number
+  /** 本次生成耗时（秒）、词元消耗与取材两侧字数，旧任务为 0 */
+  elapsed: number
+  tokens: number
+  tokens_estimated: boolean
+  calls: number
+  orig_chars: number
+  polished_chars: number
   /** 笔记落盘的任务目录 data/<媒体名>/<job_id>/ */
   dir: string
   /** 相对数据根的两级串「媒体目录\任务子目录」，卡片上「存于 xxx」显示这个 */
@@ -751,6 +766,10 @@ export interface PolishResult {
   removed_words: Record<string, number>
   chunks: number
   elapsed: number
+  /** 本次精校消耗的词元；tokens_estimated 为 true 表示含字符估算 */
+  tokens: number
+  tokens_estimated: boolean
+  calls: number
   model: string
   files: PolishFile[]
   dir: string
@@ -792,6 +811,8 @@ export interface PolishTask {
   chars_after: number
   fallback: number
   elapsed: number
+  tokens: number
+  tokens_estimated: boolean
   position: number
 }
 
@@ -954,6 +975,13 @@ export interface InterviewResult {
   terms: number
   rejected: number
   elapsed: number
+  /** 本次提炼消耗的词元、取材两侧字数与素材正文字数 */
+  tokens: number
+  tokens_estimated: boolean
+  calls: number
+  orig_chars: number
+  polished_chars: number
+  material_chars: number
   model: string
   files: InterviewFile[]
   /** 面试材料落盘的任务目录 data/interview/<媒体名>/<job_id>/ */

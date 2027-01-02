@@ -55,7 +55,9 @@ MARK_LABEL = "笔记来源"
 # 只存轻量字段：成品正文以媒体目录里的 KEY笔记 *.md 为准，不在 JSON 里存第二份。
 STATE_FILE = "note_state.json"
 STATE_FIELDS = ("status", "percent", "step", "path", "docx", "error",
-                "started_at", "finished_at", "chunks", "chars")
+                "started_at", "finished_at", "chunks", "chars",
+                "elapsed", "tokens", "tokens_estimated", "calls",
+                "orig_chars", "polished_chars")
 # 全局并发上限：一次只跑一个生成。三个大任务并发会把接口和账户额度打满，
 # 结果是全部超时，还不如排队一个个来。其余任务排队，进度里给排队位置。
 MAX_WORKERS = 1
@@ -540,6 +542,11 @@ class NoteService:
                     exists=exists, path=path,
                     docx=str(state.get("docx") or ""),
                     chars=int(state.get("chars") or 0),
+                    elapsed=float(state.get("elapsed") or 0.0),
+                    tokens=int(state.get("tokens") or 0),
+                    tokens_estimated=bool(state.get("tokens_estimated")),
+                    orig_chars=int(state.get("orig_chars") or 0),
+                    polished_chars=int(state.get("polished_chars") or 0),
                     created_at=float(state.get("finished_at") or saved_at))
         if status == "queued":
             item["position"] = self._queue_position(job_id)
@@ -724,6 +731,7 @@ class NoteService:
         self._persist(job_id, force=changed)
 
     def _run(self, job_id: str, overrides: dict) -> None:
+        started = time.time()
         stream = bool(overrides.get("stream"))
         source = str(overrides.get("source")
                      or (self._state.get(job_id) or {}).get("source")
@@ -738,6 +746,8 @@ class NoteService:
             merge_prompt = PG.harden(PS.merge_prompt(params))
             map_prompt = PG.harden(PS.map_prompt(params))
             client = self._client(overrides)
+            # 本次生成的词元从零开始算（分段抽取、归并、成篇、续写都算在内）
+            client.reset_usage()
             topic, duration = self._topic(job), self._duration(job)
             chunks = NP.plan_chunks(rows)
 
@@ -810,6 +820,8 @@ class NoteService:
             markdown = self._shape(markdown)
             # 每生成一次就是一份新文件，原笔记保留，卡片随后展示这份最新的
             md_path, docx_path, html, count = self._write(job_id, job, markdown)
+            usage = client.usage()
+            orig_chars, polished_chars = self._text_chars(job_id, job)
             with self._lock:
                 self._state[job_id].update({
                     "status": "done", "percent": 100.0, "step": "已完成",
@@ -817,6 +829,11 @@ class NoteService:
                     "html": html, "error": "",
                     "finished_at": time.time(), "chunks": len(chunks),
                     "chars": len(markdown), "count": count,
+                    "elapsed": round(time.time() - started, 1),
+                    "tokens": int(usage.get("total_tokens") or 0),
+                    "tokens_estimated": int(usage.get("estimated") or 0) > 0,
+                    "calls": int(usage.get("calls") or 0),
+                    "orig_chars": orig_chars, "polished_chars": polished_chars,
                 })
             self._persist(job_id, force=True)
             log.info("Key 笔记生成完成 job=%s 片段=%d 字数=%d MD=%s DOCX=%s",
@@ -1333,6 +1350,20 @@ class NoteService:
         return NMG.source_mark(MARK_LABEL, self._transcribe_model(job),
                                self._transcript_file(job, job_id), created)
 
+    def _text_chars(self, job_id: str, job) -> tuple[int, int]:
+        """取材文本字数：原文总字数与精校总字数各算一份，卡片上分开看。"""
+        try:
+            rows = NP.numbered(getattr(job, "segments", None) or [])
+        except Exception:  # noqa: BLE001 字数统计失败不该毁掉整篇笔记
+            rows = []
+        orig = sum(len(str(text or "")) for _, text in rows)
+        try:
+            polished = self._polished_texts(job_id) or {}
+        except NoteError:
+            polished = {}
+        after = sum(len(str(text or "")) for text in polished.values()) if polished else 0
+        return orig, after
+
     def _write(self, job_id: str, job, markdown: str) -> tuple[Path, Path, str, int]:
         """落盘一份新笔记，返回 (md 路径, docx 路径, 预览 HTML, 该媒体已有份数)。
 
@@ -1476,6 +1507,12 @@ class NoteService:
         note_dir = self._note_dir(job, job_id)
         base = {"exists": False, "path": "", "docx": "", "markdown": "", "html": "",
                 "chars": 0, "created_at": 0.0,
+                "elapsed": float(state.get("elapsed") or 0.0),
+                "tokens": int(state.get("tokens") or 0),
+                "tokens_estimated": bool(state.get("tokens_estimated")),
+                "calls": int(state.get("calls") or 0),
+                "orig_chars": int(state.get("orig_chars") or 0),
+                "polished_chars": int(state.get("polished_chars") or 0),
                 "dir": str(note_dir),
                 "dir_rel": paths.data_rel(note_dir),
                 "dir_name": self._media_name(job, job_id),
